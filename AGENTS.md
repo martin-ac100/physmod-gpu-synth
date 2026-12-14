@@ -19,8 +19,10 @@ model documentation):
    in-loop DC servo + Wooden Body IR
 4. **Brass (Trumpet/Horn)** — full-period non-inverting bore + biased
    compressive lip valve (flute-proven topology; even+odd full harmonic
-   series) + in-loop DC blocker + 30 Hz output servo + cubic pre-emphasis
-   (cancels master-tanh rectification of the skewed waveform) + chiff attack
+   series) + in-loop DC blocker + 30 Hz output servo + chiff attack +
+   gated breath (`env²·gate`) with release crossfade to a passive damped
+   bore ring-out + soft tanh saturation + guaranteed deactivation
+   (master-tanh rectification DC now handled by the fx_mix master DC blocker)
 5. **Mallet Percussion (Marimba/Vibraphone)** — P5 8-mode COUPLED 2-pole modal
    bank (cascade feedforward) + mallet hardness + vibraphone tremolo motor
 6. **Clarinet** — quarter-wave reed loop (odd harmonics) + chiff + DC blocker
@@ -51,7 +53,7 @@ model documentation):
 2. **GPU Struct Alignment (`phys-shared/src/gpu_types.rs`)**:
    - Every struct shared with WGSL MUST be `#[repr(C)]` and derive `bytemuck::Pod, bytemuck::Zeroable`.
    - Every struct size MUST be a multiple of 16 bytes (verified by `cargo test -p phys-shared`):
-     GlobalUniforms 32 B, InstrumentParams 240 B, VoiceState 160 B, FxState 64 B.
+     GlobalUniforms 32 B, InstrumentParams 240 B, VoiceState 160 B, FxState 80 B.
    - All `vec4<f32>` fields in uniform structs MUST start at 16-byte boundaries.
 3. **Ring Buffer Safety**:
    - `delay_lines` is sized `256 * 2048` floats (`MAX_VOICES * MAX_DELAY_LEN`). Always mask with `& 2047u`.

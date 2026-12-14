@@ -589,40 +589,60 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // FIX: the FLUTE-PROVEN topology — the only full-period
             // self-oscillating voice measured stable across the register:
             // embouchure BIAS offsets the valve operating point, a weak
-            // in-loop LP (pole 0.16) + hard clamp limit, an in-loop DC
-            // blocker (pole 0.9995) strips the bias, and CONTINUOUS breath
-            // noise bootstraps and sustains the resonance. The bias makes
-            // the valve transfer ASYMMETRIC, which injects the EVEN
-            // harmonics real brass radiates — no output-side shaper needed.
+            // in-loop LP + soft saturation limit, an in-loop DC blocker
+            // strips the bias, and breath noise bootstraps and sustains the
+            // resonance. The bias makes the valve transfer ASYMMETRIC,
+            // which injects the EVEN harmonics real brass radiates — no
+            // output-side shaper needed.
+            //
+            // RELEASE REDESIGN (2026-12-14, post-review): the original
+            // breath noise was NOT gated by v.gate — it kept injecting
+            // after key-up (energy stayed above the deactivation floor) and
+            // the voice never deactivated, feeding low-level hiss into the
+            // IR convolver and FDN indefinitely. Breath is now gated by
+            // env^2 * gate, the active lip drive crossfades to a passive
+            // damped bore ring-out on release (loop gain strictly < 1 once
+            // env collapses), and the master tanh's rectification DC is
+            // handled by the fx_mix master DC blocker (the old per-voice
+            // cubic pre-emphasis only cancelled DC for a single dry voice).
             let env_target = f32(v.gate) * v.velocity * (0.45 + 0.55 * params.brass_breath);
-            let env_rate = select(0.0025, 0.0012, v.gate == 1u);
+            // Fast lip/breath release (~4.6 ms tau), natural attack (~9.3 ms tau).
+            let env_rate = select(0.0045, 0.0018, v.gate == 1u);
             v.env_level = mix(v.env_level, env_target, env_rate);
 
             let w_f0 = TWO_PI * base_freq * inv_sr;
-            // Flute-proven in-loop LP: WEAK pole 0.16 (the flute runs this
-            // exact topology stably). bell_bright trades a little of it for
-            // radiation level; HF circulating in the loop is bounded by the
-            // clamp + the Thiran flat response keeps harmonics clean.
+            // In-loop LP: constant flute-proven weak pole (0.14–0.26). The
+            // release-redesign candidate — a dynamic brightness-tracking pole
+            // clamp(0.42 - 0.22*env - 0.10*bright, 0.14, 0.45) — was MEASURED
+            // and REJECTED: at attack (env ~ 0) the pole rises to 0.36, which
+            // damps the bootstrap below unity and the note never blooms (the
+            // chiff decays to a weak 4*f0 residual). The constant pole keeps
+            // startup gain identical across the register.
             let bore_lp_a = clamp(0.20 - params.brass_bell_bright * 0.06, 0.10, 0.26);
             // Pitch compensation: the in-loop LP adds phase lag at f0 —
             // subtract its phase delay from the period (same pattern as
             // every other waveguide voice).
             let tau_comp = lp_phase_delay(bore_lp_a, w_f0);
-            let period = max(6.0, clamp(sr / base_freq, 6.0, f32(DELAY_LEN - 4u)) - tau_comp);
+            let period = clamp(sr / base_freq - tau_comp, 6.0, f32(DELAY_LEN - 4u));
 
             let rnd = next_rand(v.rng_state);
             v.rng_state = rnd.state;
-            // Lip "chiff": short noise burst at attack (clarinet pattern) +
-            // the tongue attack of a real brass entry.
+            // Lip "chiff": short noise burst at attack (the tongue attack of
+            // a real brass entry).
             var chiff = 0.0;
             if (v.age_samples <= 256u) {
                 let fade = 1.0 - f32(v.age_samples) / 256.0;
                 chiff = rnd.value * fade * fade * v.velocity * (0.25 + params.brass_lip_tension * 0.25);
             }
-            // Turbulent breath — CONTINUOUS excitation (flute-proven): the
-            // noise keeps the resonance awake and bootstraps oscillation.
-            let breath = rnd.value * 0.030 * (0.35 + v.env_level)
-                * (0.5 + params.brass_lip_tension * 0.5);
+            // Turbulent breath — GATED: env^2 * gate. The hiss stops the
+            // moment the key lifts; while held it bootstraps and sustains
+            // the resonance (flute-proven continuous excitation). Amplitude
+            // keeps the measured-stable bootstrap level (the env^2 gate
+            // alone starved the startup seed — MEASURED: the note bloomed
+            // on the chiff, then collapsed to a weak 4*f0 residual).
+            let breath_gate = v.env_level * v.env_level * f32(v.gate);
+            let breath_noise = rnd.value * 0.030 * (0.35 + v.env_level)
+                * (0.5 + params.brass_lip_tension * 0.5) * breath_gate;
 
             // Flutter/growl: 30 Hz AM on the loop gain. Per-voice
             // INTEGRATED phase (P1 pattern — immune to wall-clock jitter).
@@ -634,83 +654,80 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // DC and Nyquist — MEASURED: every note with |eta| > 0.13 fell
             // to the subharmonic capture of the zero-bias design; the linear
             // read is dispersion-free) + HF droop |1-2*frac| = genuine
-            // in-loop bore damping of the circulating harmonics. State-free
-            // (fd_y_prev unused here). The age guard inside the helper keeps
-            // stolen voices from reading stale waveform.
+            // in-loop bore damping of the circulating harmonics. State-free.
+            // The age guard inside the helper keeps stolen voices from
+            // reading stale waveform.
             let delayed = read_delay_linear(dl_base, v.write_pos, v.age_samples, period);
 
-            // Lip valve — flute-proven: mouth-pressure BIAS offsets the
-            // embouchure operating point; the returning bore wave modulates
-            // it NON-INVERTING (net positive loop sign — open-bell
-            // reflection). The compressive curve limits: small-signal slope
-            // 1.5 bootstraps from breath noise, large-signal slope -> 0.55
-            // settles a stable limit cycle. LOOP-GAIN BUDGET at default
-            // playing: fb(0.98) x lip'(1.5) x LP x decay ~= 1.46 at startup,
-            // settling at |u| ~ 0.5 where the average gain crosses 1. The
-            // bias makes the transfer ASYMMETRIC -> even harmonics radiate.
+            // ACTIVE lip drive: mouth-pressure BIAS offsets the embouchure
+            // operating point; the returning bore wave modulates it
+            // NON-INVERTING (net positive loop sign — open-bell reflection).
+            // Compressive limit: small-signal slope 1.5 bootstraps from
+            // breath noise, large-signal slope -> 0.55 settles a stable
+            // limit cycle. fb/bias are the register-wide-stable coefficients
+            // (validated 220–1318 Hz): a stronger-bias variant (bias 0.385)
+            // was MEASURED and REJECTED — it pushed the valve operating point
+            // into the compressive region (slope 1.12 vs 1.35) and the loop
+            // went sub-unity (sustained RMS 0.006 vs 0.23). fb is still
+            // env-proportional enough that the released loop (fb -> 0.23,
+            // x valve 1.5 = 0.35) is deeply sub-unity.
             let fb = (0.55 + params.brass_lip_tension * 0.45) * (0.3 + v.env_level * 0.9) * growl;
             let bias = v.env_level * (0.22 + params.brass_lip_tension * 0.10);
-            let u = delayed * fb + bias + chiff * 0.5;
-            let lip = u * (1.5 - 0.95 * (u * u) / (1.0 + u * u));
+            let u = delayed * fb + bias + chiff * 0.5 + breath_noise;
+            let lip_active = u * (1.5 - 0.95 * (u * u) / (1.0 + u * u));
 
+            // RELEASE crossfade: on key-up env collapses, drive_mix -> 0 and
+            // the loop becomes the PASSIVE damped bore (delayed * 0.91,
+            // strictly sub-unity) — the air column rings out and decays,
+            // exactly like a real horn with the lips off the mouthpiece.
+            let drive_mix = smoothstep(0.02, 0.12, v.env_level);
+            let bore_raw = mix(delayed * 0.91, lip_active, drive_mix);
+
+            // Explicit loop decay: 0.9985 held (~0.85 per round trip at
+            // 440 Hz), 0.9930 released — extra damping that guarantees the
+            // released loop is strictly sub-unity even before the crossfade.
             let decay = select(0.9930, 0.9985, v.gate == 1u);
-            v.lp_state = mix(lip, v.lp_state, bore_lp_a);
-            // Hard clamp limiter (flute-proven).
-            var next_val = clamp(v.lp_state * decay + breath, -1.5, 1.5);
+            v.lp_state = mix(bore_raw, v.lp_state, bore_lp_a) * decay;
+            // Soft saturation limiter (replaces the hard +/-1.5 clamp —
+            // smooth bound, no hard-clip aliasing on peaks).
+            let bore_sat = 1.5 * tanh(v.lp_state / 1.5);
 
-            // DC blocker (flute-proven structure, pole 0.995 ~ 38 Hz): the
-            // bias DC must not circulate or rail the loop. The flute runs
-            // 0.9995, but that slow pole let a ~100 Hz parasitic mode
-            // persist in the late window (MEASURED: 10^3x the note power);
-            // pole 0.995 keeps the register clean across the whole range.
-            // The residual ~0.005 DC wander is stripped by the output
-            // servo below. States: ap_state2 = x[n-1], fd2_y_prev = y[n-1].
-            let hp = next_val - v.ap_state2 + 0.995 * v.fd2_y_prev;
-            v.ap_state2 = next_val;
-            v.fd2_y_prev = hp;
+            // In-loop DC blocker (pole 0.995 ~ 38 Hz): the bias DC must not
+            // circulate or rail the loop. POLE MATTERS: 0.9995 let a ~100 Hz
+            // parasitic mode persist at 10^3x note power; 0.995 keeps the
+            // register clean across the whole range.
+            // States: ap_state1 = x[n-1], ap_state2 = y[n-1].
+            let hp_in = bore_sat - v.ap_state1 + 0.995 * v.ap_state2;
+            v.ap_state1 = bore_sat;
+            v.ap_state2 = hp_in;
 
-            delay_lines[dl_base + v.write_pos] = hp;
+            delay_lines[dl_base + v.write_pos] = hp_in;
             v.write_pos = (v.write_pos + 1u) & DELAY_MASK;
 
-            // Radiated bell: the DC-blocked bore wave (full harmonic series,
-            // even included via the biased valve) + a whiff of turbulent
-            // breath (flute-style direct radiation). bell_bright scales the
-            // radiation level.
-            let rad = hp * (0.72 + params.brass_bell_bright * 0.28) + breath * 0.4;
-            // Output DC servo — estimate-subtract 1-pole HP (pole 0.996 =>
-            // corner ~30 Hz), OUTPUT-ONLY so it can never destabilize the
-            // loop. MEASURED: the radiated wave carries a sub-30 Hz wander
-            // (noise-driven amplitude dynamics of the sustaining loop) that
-            // survives EVERY in-loop blocker pole. The servo strips it; the
-            // servo output measures DC-free (mean -0.001) while the loop
-            // itself still wanders. Fundamentals (>= 80 Hz real brass) pass
-            // with <1% attenuation. State: ap_state1 = the DC estimate.
-            let dc_est = mix(rad, v.ap_state1, 0.996);
-            v.ap_state1 = dc_est;
-            let servo_out = rad - dc_est;
+            // Output DC servo (pole 0.996 ~ 30 Hz, OUTPUT-only so it can
+            // never destabilize the loop): strips the sub-30 Hz noise-driven
+            // wander of the sustaining loop. Fundamentals (>= 80 Hz real
+            // brass) pass with <1% attenuation.
+            // States: phase_sub = x[n-1], phase_sup = y[n-1].
+            let out_hp = hp_in - v.phase_sub + 0.996 * v.phase_sup;
+            v.phase_sub = hp_in;
+            v.phase_sup = out_hp;
 
-            // Cubic pre-emphasis — feedforward linearization of the MASTER
-            // stage. MEASURED root cause of the residual DC: fx_mix ends
-            // every voice with tanh(x * master_gain); its cubic term
-            // -g^3/3 * x^3 RECTIFIES the skewed waveform of the biased valve
-            // (measured pre-tanh third moment E[x^3] = -0.244 at A4) into a
-            // wandering quasi-DC of ~+0.006 — the servo output was already
-            // DC-free (-0.001), yet the post-tanh render carried +0.006.
-            // (The bowed voice is immune: its inverting reflection makes the
-            // steady state odd-symmetric, E[x^3] ~ 0.) FIX: pre-emphasize
-            // with x * (1 + d*x^2), d = g^2/3, so the injected +g*d*x^3
-            // term cancels the master tanh's -g^3/3*x^3 exactly: the
-            // composite response through the master stage is linear in x,
-            // zero-DC for ANY waveform skew, at any amplitude (both terms
-            // scale as the cube of the local envelope). Memoryless and
-            // output-only — cannot destabilize the loop; adds a controlled
-            // odd-harmonic expansion that replaces tanh's compression.
-            let g = globals.master_gain;
-            sample = servo_out * (1.0 + (g * g / 3.0) * servo_out * servo_out);
+            // Radiation with a clean fade: as the voice dies (energy + env
+            // collapsing) the output fades smoothly to zero — no click on
+            // deactivation. The master tanh's rectification DC of the skewed
+            // waveform is removed downstream by the fx_mix master DC blocker
+            // (pole 0.9985 ~ 11 Hz), which replaces the old per-voice cubic
+            // pre-emphasis (that only cancelled DC for a single dry voice).
+            sample = out_hp * 0.75 * smoothstep(0.0002, 0.004, v.energy + v.env_level);
 
-            v.energy = mix(v.energy, abs(sample), 0.006);
-            if (v.gate == 0u && v.env_level < 0.001 && v.energy < 0.0004) {
+            v.energy = mix(v.energy, abs(hp_in), 0.01);
+            // Guaranteed deactivation: breath is gated and the ring-out is
+            // sub-unity, so once env and energy collapse the voice shuts
+            // down cleanly instead of feeding hiss into the FX bus forever.
+            if (v.gate == 0u && v.env_level < 0.0008 && v.energy < 0.0005) {
                 v.is_active = 0u;
+                sample = 0.0;
             }
 
         } else if (v.instrument == 5u) {

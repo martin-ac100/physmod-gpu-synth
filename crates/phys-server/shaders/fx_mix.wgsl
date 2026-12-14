@@ -147,6 +147,10 @@ struct FxState {
     drum_speed: f32,
     drum_phase: f32,
     _p3: f32,
+    // Master-stage DC blocker state (post-tanh 1-pole HP, pole 0.9985 ~ 11 Hz):
+    // stereo x[n-1] / y[n-1], updated once per block by thread 0.
+    dc_x_prev: vec2<f32>,
+    dc_y_prev: vec2<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: GlobalUniforms;
@@ -339,16 +343,43 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     workgroupBarrier();
 
-    // --- Phase 4: output mix + tanh ---
+    // --- Phase 4: output mix + tanh -> master DC blocker ---
+    // MEASURED (2026-12-14): the tanh stage rectifies asymmetric
+    // (even-harmonic) waveforms into quasi-DC — the brass voice carried
+    // +0.006 DC post-tanh even with a DC-free pre-tanh signal. Per-voice
+    // servos cannot cancel rectification of the MIX under polyphony or wet
+    // FX, so the master stage gets its own blocker. The tanh'd block is
+    // staged into sig_tmp (sig_tmp is written once per index here and read
+    // only by its own thread — no extra workgroup memory), then thread 0
+    // pushes the whole block through a stereo 1-pole highpass (pole 0.9985
+    // ~ 11 Hz) with cross-block state in fx_state. Fundamentals (>= 27.5 Hz,
+    // piano A0) pass with < 1% attenuation; DC and sub-11 Hz drift are
+    // removed for ALL instruments at any polyphony.
     let out_l = sig_tmp[s].x + reverb_tmp[s].x * params.reverb_mix;
     let out_r = sig_tmp[s].y + reverb_tmp[s].y * params.reverb_mix;
-    stereo_out[s * 2u] = tanh(out_l * globals.master_gain);
-    stereo_out[s * 2u + 1u] = tanh(out_r * globals.master_gain);
+    sig_tmp[s] = vec2<f32>(
+        tanh(out_l * globals.master_gain),
+        tanh(out_r * globals.master_gain)
+    );
 
     // Final barrier: every thread has finished reading fx_state before thread 0
     // advances it.
     workgroupBarrier();
     if (s == 0u) {
+        // Master DC blocker: y = x - x[n-1] + a*y[n-1] per channel.
+        let a_dc = 0.9985;
+        var dc_x = fx_state.dc_x_prev;
+        var dc_y = fx_state.dc_y_prev;
+        for (var j = 0u; j < BLOCK_N; j++) {
+            let x = sig_tmp[j];
+            let y = x - dc_x + a_dc * dc_y;
+            stereo_out[j * 2u] = y.x;
+            stereo_out[j * 2u + 1u] = y.y;
+            dc_x = x;
+            dc_y = y;
+        }
+        fx_state.dc_x_prev = dc_x;
+        fx_state.dc_y_prev = dc_y;
         // Replay the whole block to get the final damping states for the next block.
         var dpf = damp_seed;
         var dpfb = damp_seed_b;

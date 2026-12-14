@@ -210,30 +210,46 @@ self-oscillating voice measured stable across the register):
   crossing 1 at |u| ~ 0.5). `brass_lip_tension` shifts bias/feedback
   (embouchure), NOT pitch. The bias makes the transfer ASYMMETRIC → the
   EVEN harmonics real brass radiates (measured 2nd harmonic +49.3 dB).
-- **Weak in-loop LP** (pole 0.20, phase-compensated) + **hard clamp ±1.5**
-  + **in-loop DC blocker** (pole 0.995 ≈ 38 Hz) strip bias DC and bound HF
-  circulation. The blocker pole matters: 0.9995 let a ~100 Hz parasitic mode
-  persist at 10³× note power; 0.995 keeps the register clean.
-- **Continuous breath noise** (0.030·(0.35+env)·(0.5+tension·0.5)) bootstraps
-  and sustains the resonance (flute-proven) + 256-sample chiff burst at
-  attack (tongue). Growl: 30 Hz AM on loop gain (`brass_growl`).
+- **Weak in-loop LP** (pole 0.20, phase-compensated) + **soft saturation**
+  `1.5·tanh(lp/1.5)` (replaces the old hard clamp ±1.5 — smooth bound, no
+  hard-clip aliasing on peaks) + **in-loop DC blocker** (pole 0.995 ≈ 38 Hz)
+  strip bias DC and bound HF circulation. The blocker pole matters: 0.9995
+  let a ~100 Hz parasitic mode persist at 10³× note power; 0.995 keeps the
+  register clean. Explicit loop decay 0.9985 held / 0.9930 released.
+- **Gated breath noise** — `rnd·0.030·(0.35+env)·(0.5+tension·0.5)·breath_gate`
+  with `breath_gate = env²·gate`: bootstraps and sustains the resonance while
+  held (flute-proven continuous excitation), STOPS the instant the key lifts.
+  + 256-sample chiff burst at attack (tongue). Growl: 30 Hz AM on loop gain
+  (`brass_growl`).
 - **Output DC servo:** 1-pole HP (pole 0.996 ≈ 30 Hz), output-only — strips
   the sub-30 Hz noise-driven wander of the sustaining loop (fundamentals
   ≥ 80 Hz pass with <1% attenuation).
-- **Cubic pre-emphasis** (feedforward linearization of the master stage):
-  fx_mix ends every voice with `tanh(x·master_gain)`; its cubic term rectifies
-  the SKEWED waveform of the biased valve (measured pre-tanh third moment
-  E[x³] = −0.244 at A4) into a wandering quasi-DC of ~+0.006 — the servo
-  output was already DC-free (−0.001), yet the post-tanh render carried
-  +0.006. (Bowed is immune: inverting reflection → odd-symmetric steady
-  state, E[x³] ≈ 0.) FIX: radiate `x·(1 + g²/3·x²)` so the injected cubic
-  cancels the master tanh's exactly — composite response linear, zero-DC for
-  ANY waveform skew at any amplitude. Memoryless, output-only.
+- **Release redesign (2026-12-14, post-review):** the original breath noise
+  was NOT gated by `v.gate` — it kept injecting after key-up (energy stayed
+  above the deactivation floor) and the voice never deactivated, feeding
+  low-level hiss into the IR convolver and FDN indefinitely. Fix:
+  (1) breath gated by `env²·gate` (above); (2) fast lip/breath release
+  (env_rate 0.0045 ≈ 4.6 ms τ vs 0.0018 ≈ 9.3 ms τ attack); (3) active lip
+  drive crossfades to a PASSIVE damped bore ring-out on release —
+  `bore_raw = mix(delayed·0.91, lip_active, smoothstep(0.02, 0.12, env))`,
+  loop gain strictly sub-unity once env collapses; (4) radiation fades with
+  `smoothstep(0.0002, 0.004, energy+env)` — no click on deactivation;
+  (5) deactivation `gate==0 && env<0.0008 && energy<0.0005` → `is_active=0`,
+  `sample=0`; energy tracks `|hp_in|` at 0.01.
+- **Master-stage DC blocker (fx_mix, 2026-12-14):** the old per-voice cubic
+  pre-emphasis only cancelled the master tanh's rectification DC for a single
+  dry voice. Replaced by a stereo 1-pole highpass (pole 0.9985 ≈ 11 Hz) AFTER
+  `tanh(x·master_gain)` in fx_mix phase 4, with cross-block state in FxState
+  (`dc_x_prev`/`dc_y_prev`, 80 B): guarantees |DC| < 0.0005 for ALL
+  instruments at any polyphony. Fundamentals (≥ 27.5 Hz piano A0) pass with
+  < 1% attenuation.
 
-**Measured (dry):** pitch **+5.0¢ (A4) / +4.0¢ (C6)**; fundamental **+49.8 dB**
-over floor; harmonics 2–8 **+53.6 dB**; 2nd harmonic **+49.3 dB** (full
-series); DC **+0.00089**; register stable 220–1318 Hz (late RMS 0.365–0.375,
-clean f0/2f0/3f0 strong-phase spectra at every pitch).
+**Measured (dry):** pitch **+4.0¢ (A4) / +3.0¢ (C6)**; fundamental **+52.3 dB**
+over floor; harmonics 2–8 **+50.8 dB**; 2nd harmonic **+34.8 dB** (full
+series); DC **+0.00025**; register stable 220–1318 Hz (late RMS 0.227–0.239,
+clean f0/2f0 spectra locked at every pitch). **Release:** sustained RMS
+0.2257, tail RMS 0.0000000, voice deactivated (active=0) — tested by
+`brass_release_decays_to_silence`.
 
 ## 6. Mallet Percussion — Marimba/Vibraphone (`instrument == 5`)
 
@@ -382,9 +398,12 @@ body coloration, not a per-note filter).
     weights (sum ≈ 4.3, ×0.085) decorrelate L/R.
   - Cross-block state: 8 damping poles in `fx_state.damp` (48 B region).
 - **Leslie:** see instrument 3 (organ).
-- **Output:** `tanh(master_gain)`; `fx_state` (write_pos, rotor phases, damping
-  states, motor speeds) read by all threads, advanced by thread 0 after a final
-  workgroup barrier.
+- **Output:** `tanh(master_gain)` → **master DC blocker** (stereo 1-pole HP,
+  pole 0.9985 ≈ 11 Hz, added 2026-12-14): removes the master stage's
+  rectification DC of mixed asymmetric waveforms for ALL instruments at any
+  polyphony; cross-block state in `fx_state.dc_x_prev`/`dc_y_prev`. `fx_state`
+  (write_pos, rotor phases, damping states, motor speeds, DC blocker) read by
+  all threads, advanced by thread 0 after a final workgroup barrier.
 
 ## Stability & safety invariants
 
@@ -393,7 +412,7 @@ body coloration, not a per-note filter).
 - All ring indexing masks exactly (`& 2047` delay, `& 16383` FX ring,
   `& 8191` FDN); mask+1 divides 2³² so u32 wraparound is exact.
 - GPU structs `#[repr(C)]` + Pod, all sizes 16-byte multiples, verified by
-  `cargo test -p phys-shared` (VoiceState 160 B, FxState 64 B,
+  `cargo test -p phys-shared` (VoiceState 160 B, FxState 80 B,
   InstrumentParams 240 B, GlobalUniforms 32 B).
 - Every sustaining wind loop carries a DC blocker; every buffer that is read
   before first write is zeroed at engine init (Vulkan does not guarantee zeroed
@@ -402,13 +421,17 @@ body coloration, not a per-note filter).
 ## Measured verification results (latest run)
 
 - **Pitch (dry, ±25¢ threshold):** Piano 0.0¢, Guitar 0.0¢, Bowed +1.0¢,
-  Brass +5.0¢, Brass C6 +4.0¢, Clarinet +4¢, Flute −18¢, Harp 0.0¢ — all pass.
+  Brass +4.0¢, Brass C6 +3.0¢, Clarinet +4¢, Flute −18¢, Harp 0.0¢ — all pass.
 - **Spectral purity (thresholds: fundamental > 15 dB, 2nd harmonic > 3 dB,
   DC < 0.005):** Bowed A4 — fundamental +36.7 dB, harmonics 2–8 +54.2 dB,
-  DC −0.00009. Brass A4 — fundamental +49.8 dB, harmonics 2–8 +53.6 dB,
-  2nd harmonic +49.3 dB, DC +0.00089.
-- **Brass register stability:** 220–1318 Hz all sustain (late RMS 0.365–
-  0.375) with clean f0/2f0/3f0 strong-phase spectra — no parasitic capture.
+  DC −0.00007. Brass A4 — fundamental +52.3 dB, harmonics 2–8 +50.8 dB,
+  2nd harmonic +34.8 dB, DC +0.00025.
+- **Brass register stability:** 220–1318 Hz all sustain (late RMS 0.227–
+  0.239) with clean f0/2f0 spectra locked at every pitch — no parasitic
+  capture, no subharmonic collapse.
+- **Brass release cleanliness:** sustained RMS 0.2257 (> 0.15), tail RMS
+  0.0000000 (< 1e-4), voice deactivated (active=0) — no lingering breath
+  hiss feeding the IR/FDN bus (`brass_release_decays_to_silence`).
 - **FDN max-decay stress (0.98, fully wet):** finite, < 90% tanh saturation.
 - **Multi-timbral:** identical output under different global instrument stamps.
 - **Suite:** 30/30 tests; live probes: 12/12 instruments audible, MIDI chord

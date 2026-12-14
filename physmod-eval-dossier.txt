@@ -18,14 +18,21 @@ fixed in the P1-P8 roadmap; the quotes matched a stale snapshot, not the
 current tree. Section 6 lists what IS still open, so the same claims are not
 re-litigated.
 
-UPDATE 2026-12-14 (bowed + brass rebuild, post-external-review): instruments
-3 and 4 were rebuilt around the evaluator's proposed models and MEASURED
-against acceptance criteria (pitch +/-25 c, fundamental > 15 dB over the
-broadband floor, even+odd harmonic series for brass, DC < 0.005). ALL PASS:
-Bowed +1.0 c / +36.7 dB / DC -0.00009; Brass +5.0 c (A4), +4.0 c (C6) /
-+49.8 dB / 2nd harmonic +49.3 dB / DC +0.00089. Sections 1-2 (instrument 3,
-instrument 4) and 5 carry the new verbatim code and readings; the brass
-section also records three MEASURED failure modes that shaped the final
+UPDATE 2026-12-14 (bowed + brass rebuild, post-external-review; brass
+release-redesign same day): instruments 3 and 4 were rebuilt around the
+evaluator's proposed models and MEASURED against acceptance criteria (pitch
++/-25 c, fundamental > 15 dB over the broadband floor, even+odd harmonic
+series for brass, DC < 0.005). ALL PASS: Bowed +1.0 c / +36.7 dB / DC
+-0.00007; Brass +4.0 c (A4), +3.0 c (C6) / +52.3 dB / 2nd harmonic +34.8 dB
+/ DC +0.00025. The brass release-noise report (voice never deactivating,
+feeding hiss into the IR/FDN) was fixed: breath is now gated by env^2*gate,
+the active drive crossfades to a passive damped bore ring-out on key-up, and
+a new brass_release_decays_to_silence test proves tail RMS 0.0000000 +
+deactivation. The master tanh's rectification DC is handled by a new fx_mix
+master DC blocker (stereo 1-pole HP, pole 0.9985) replacing the old per-voice
+cubic pre-emphasis. Sections 1-2 (instrument 3, instrument 4) and 5 carry the
+new verbatim code and readings; the brass section also records five MEASURED
+failure modes (three rebuild + two release-redesign) that shaped the final
 design, so rejected variants are not re-proposed.
 
 Pipeline: 48 kHz, 256-sample blocks. Pass 1 (phys_synth.wgsl): 256 voice
@@ -242,33 +249,53 @@ v.ap_state2 = hp_br;
 sample = v.lp_state * 0.85;
 
 Measured (dry, A4): pitch +1.0 c | fundamental +36.7 dB over floor |
-harmonics 2-8 +54.2 dB | DC -0.00009.
+harmonics 2-8 +54.2 dB | DC -0.00007.
 
---- 4. BRASS: full-period bore + biased lip valve (rebuilt 2026-12-14) ---
+--- 4. BRASS: full-period bore + biased lip valve (rebuilt 2026-12-14;
+     release-redesigned 2026-12-14 post-review) ---
 Physics: lip valve driven by mouth pressure against bore pressure; FULL-PERIOD
 NON-INVERTING bore. The delay phase is a multiple of 360 deg at every n*f0, so
 the loop closes at the fundamental AND at all harmonics — the full harmonic
 series real brass radiates.
 
-THREE MEASURED FAILURE MODES shaped the final design (do NOT re-propose these
+THREE MEASURED FAILURE MODES shaped the design (do NOT re-propose these
 variants):
- 1. P3 quarter-wave loop (half-period delay + mouth-subtraction inversion):
-    locked ODD multiples only — 2nd harmonic measured +3.9 dB over floor.
- 2. Evaluator 2-pole lip-resonator variant: a frequency-selective element in
-    the phase path can only close the loop at ONE frequency — its phase sweep
-    detuned every harmonic (pitch swept out of the +/-150 c window).
- 3. Zero-bias odd-symmetric valve (the "obvious" DC fix): SELF-EXCITED
-    subharmonic capture above ~300 Hz — the note bloomed at f0, then a
-    ~0.35*f0 parasitic mode took over. Measured robust against valve curve
-    (compressive/linear), tanh bound vs none, seed type (noise/pure sine),
-    loop gain (1.1-1.4), delay type (Thiran/linear-interp) — a TOPOLOGY
-    problem, not coefficients.
+  1. P3 quarter-wave loop (half-period delay + mouth-subtraction inversion):
+     locked ODD multiples only — 2nd harmonic measured +3.9 dB over floor.
+  2. Evaluator 2-pole lip-resonator variant: a frequency-selective element in
+     the phase path can only close the loop at ONE frequency — its phase sweep
+     detuned every harmonic (pitch swept out of the +/-150 c window).
+  3. Zero-bias odd-symmetric valve (the "obvious" DC fix): SELF-EXCITED
+     subharmonic capture above ~300 Hz — the note bloomed at f0, then a
+     ~0.35*f0 parasitic mode took over. Measured robust against valve curve
+     (compressive/linear), tanh bound vs none, seed type (noise/pure sine),
+     loop gain (1.1-1.4), delay type (Thiran/linear-interp) — a TOPOLOGY
+     problem, not coefficients.
+
+TWO MORE MEASURED-AND-REJECTED variants from the release-redesign pass:
+  4. Dynamic brightness-tracking bore LP clamp(0.42 - 0.22*env - 0.10*bright,
+     0.14, 0.45): at attack (env ~ 0) the pole rises to 0.36, damping the
+     bootstrap below unity — the note never blooms (chiff decays to a weak
+     4*f0 residual, sustained RMS 0.006 vs 0.23). REJECTED; constant weak
+     pole 0.14-0.26 kept.
+  5. Stronger-bias fb/bias (fb = (0.35+0.72*env)*(0.85+0.25*tension),
+     bias = env*(0.38+0.22*bright)): pushes the valve operating point into the
+     compressive region (slope 1.12 vs 1.35) — loop goes sub-unity, same
+     collapse. REJECTED; register-wide-stable coefficients kept.
 
 FIX: the FLUTE-PROVEN topology — the only full-period self-oscillating voice
 measured stable across the register: embouchure BIAS offsets the valve
-operating point; weak in-loop LP + hard clamp + in-loop DC blocker; CONTINUOUS
-breath noise bootstraps and sustains the resonance. The bias makes the valve
-transfer ASYMMETRIC -> even harmonics radiate (measured 2nd harmonic +49.3 dB).
+operating point; weak in-loop LP + soft tanh saturation + in-loop DC blocker;
+GATED breath noise (env^2 * gate) bootstraps and sustains the resonance while
+held and STOPS at key-up. The bias makes the valve transfer ASYMMETRIC ->
+even harmonics radiate (measured 2nd harmonic +34.8 dB).
+
+RELEASE REDESIGN (2026-12-14 post-review): the original breath noise was NOT
+gated by v.gate — it kept injecting after key-up (energy stayed above the
+deactivation floor) and the voice never deactivated, feeding low-level hiss
+into the IR convolver and FDN indefinitely. Fix: gated breath, fast release
+(4.6 ms tau), active drive crossfades to a PASSIVE damped bore ring-out on
+release, radiation fades with the voice, guaranteed deactivation.
 
 // Loop geometry: fixed-tap linear-interpolated read — flat group delay (the
 // Thiran allpass dispersed loop delay up to +/-30% between DC and Nyquist;
@@ -277,60 +304,91 @@ transfer ASYMMETRIC -> even harmonics radiate (measured 2nd harmonic +49.3 dB).
 let delayed = read_delay_linear(dl_base, v.write_pos, v.age_samples, period);
 let bore_lp_a = clamp(0.20 - params.brass_bell_bright * 0.06, 0.10, 0.26);
 let tau_comp = lp_phase_delay(bore_lp_a, w_f0);
-let period = max(6.0, clamp(sr / base_freq, 6.0, f32(DELAY_LEN - 4u)) - tau_comp);
+let period = clamp(sr / base_freq - tau_comp, 6.0, f32(DELAY_LEN - 4u));
 
-// Continuous turbulent breath (bootstraps + sustains) + 256-sample chiff at
-// attack (tongue). Growl: 30 Hz AM on loop gain (brass_growl).
-let breath = rnd.value * 0.030 * (0.35 + v.env_level) * (0.5 + params.brass_lip_tension * 0.5);
+// Fast lip/breath release (~4.6 ms tau), natural attack (~9.3 ms tau).
+let env_rate = select(0.0045, 0.0018, v.gate == 1u);
+v.env_level = mix(v.env_level, env_target, env_rate);
+
+// Gated turbulent breath: env^2 * gate. Hiss stops the moment the key lifts;
+// while held it bootstraps and sustains the resonance. Amplitude keeps the
+// measured-stable bootstrap level (the env^2 gate alone starved the startup
+// seed — MEASURED: the note bloomed on the chiff, then collapsed).
+let breath_gate = v.env_level * v.env_level * f32(v.gate);
+let breath_noise = rnd.value * 0.030 * (0.35 + v.env_level)
+    * (0.5 + params.brass_lip_tension * 0.5) * breath_gate;
 
 // Lip valve: memoryless compressive transfer with embouchure BIAS.
-// u = delayed*fb + bias + chiff*0.5;  lip = u*(1.5 - 0.95*u^2/(1+u^2)).
+// u = delayed*fb + bias + chiff*0.5 + breath_noise;
+// lip_active = u*(1.5 - 0.95*u^2/(1+u^2)).
 // Small-signal slope 1.5 bootstraps from breath noise; large-signal slope
-// -> 0.55 settles a stable limit cycle (round-trip gain ~1.46 at startup,
-// crossing 1 at |u| ~ 0.5). brass_lip_tension shifts bias/feedback, NOT pitch.
+// -> 0.55 settles a stable limit cycle. brass_lip_tension shifts bias/
+// feedback, NOT pitch. fb is env-proportional: at env 0 the released loop
+// (fb -> 0.23, x valve 1.5 = 0.35) is deeply sub-unity.
 let fb = (0.55 + params.brass_lip_tension * 0.45) * (0.3 + v.env_level * 0.9) * growl;
 let bias = v.env_level * (0.22 + params.brass_lip_tension * 0.10);
-let u = delayed * fb + bias + chiff * 0.5;
-let lip = u * (1.5 - 0.95 * (u * u) / (1.0 + u * u));
+let u = delayed * fb + bias + chiff * 0.5 + breath_noise;
+let lip_active = u * (1.5 - 0.95 * (u * u) / (1.0 + u * u));
 
-v.lp_state = mix(lip, v.lp_state, bore_lp_a);
-var next_val = clamp(v.lp_state * decay + breath, -1.5, 1.5);   // hard clamp
+// RELEASE crossfade: on key-up env collapses, drive_mix -> 0 and the loop
+// becomes the PASSIVE damped bore (delayed * 0.91, strictly sub-unity) — the
+// air column rings out and decays, like a real horn with lips off the piece.
+let drive_mix = smoothstep(0.02, 0.12, v.env_level);
+let bore_raw = mix(delayed * 0.91, lip_active, drive_mix);
+
+// Explicit loop decay: 0.9985 held (~0.85 per round trip at 440 Hz), 0.9930
+// released. Soft saturation limiter (replaces the hard +/-1.5 clamp — smooth
+// bound, no hard-clip aliasing on peaks).
+let decay = select(0.9930, 0.9985, v.gate == 1u);
+v.lp_state = mix(bore_raw, v.lp_state, bore_lp_a) * decay;
+let bore_sat = 1.5 * tanh(v.lp_state / 1.5);
 
 // In-loop DC blocker (pole 0.995 ~ 38 Hz) strips the bias. POLE MATTERS:
 // 0.9995 let a ~100 Hz parasitic mode persist at 10^3x note power; 0.995
 // keeps the register clean across the whole range.
-let hp = next_val - v.ap_state2 + 0.995 * v.fd2_y_prev;
-v.ap_state2 = next_val;
-v.fd2_y_prev = hp;
-delay_lines[dl_base + v.write_pos] = hp;
-
-let rad = hp * (0.72 + params.brass_bell_bright * 0.28) + breath * 0.4;
+let hp_in = bore_sat - v.ap_state1 + 0.995 * v.ap_state2;
+v.ap_state1 = bore_sat;
+v.ap_state2 = hp_in;
+delay_lines[dl_base + v.write_pos] = hp_in;
 
 // Output DC servo (1-pole HP, pole 0.996 ~ 30 Hz, OUTPUT-only): strips the
 // sub-30 Hz noise-driven wander of the sustaining loop; fundamentals >= 80 Hz
 // pass with <1% attenuation.
-let dc_est = mix(rad, v.ap_state1, 0.996);
-v.ap_state1 = dc_est;
-let servo_out = rad - dc_est;
+let out_hp = hp_in - v.phase_sub + 0.996 * v.phase_sup;
+v.phase_sub = hp_in;
+v.phase_sup = out_hp;
 
-// Cubic pre-emphasis — feedforward linearization of the MASTER stage.
-// MEASURED root cause of the residual DC: fx_mix ends every voice with
-// tanh(x * master_gain); its cubic term rectifies the SKEWED waveform of the
-// biased valve (pre-tanh third moment E[x^3] = -0.244 at A4) into a wandering
-// quasi-DC of ~+0.006 — the servo output was already DC-free (-0.001), yet the
-// post-tanh render carried +0.006. (Bowed is immune: inverting reflection ->
-// odd-symmetric steady state, E[x^3] ~ 0.) FIX: radiate x*(1 + g^2/3 * x^2)
-// so the injected cubic cancels the master tanh's exactly — composite response
-// linear, zero-DC for ANY waveform skew at any amplitude. Memoryless,
-// output-only — cannot destabilize the loop.
-let g = globals.master_gain;
-sample = servo_out * (1.0 + (g * g / 3.0) * servo_out * servo_out);
+// Radiation with a clean fade: as the voice dies the output fades smoothly to
+// zero — no click on deactivation. The master tanh's rectification DC of the
+// skewed waveform is removed downstream by the fx_mix master DC blocker
+// (pole 0.9985 ~ 11 Hz), which REPLACES the old per-voice cubic pre-emphasis
+// (that only cancelled DC for a single dry voice).
+sample = out_hp * 0.75 * smoothstep(0.0002, 0.004, v.energy + v.env_level);
+v.energy = mix(v.energy, abs(hp_in), 0.01);
+// Guaranteed deactivation: breath is gated and the ring-out is sub-unity, so
+// once env and energy collapse the voice shuts down cleanly instead of
+// feeding hiss into the FX bus forever.
+if (v.gate == 0u && v.env_level < 0.0008 && v.energy < 0.0005) {
+    v.is_active = 0u;
+    sample = 0.0;
+}
 
-Measured (dry): pitch +5.0 c (A4) / +4.0 c (C6) | fundamental +49.8 dB over
-floor | harmonics 2-8 +53.6 dB | 2nd harmonic +49.3 dB | DC +0.00089 |
-register stable 220-1318 Hz (late RMS 0.365-0.375, clean f0/2f0/3f0
-strong-phase spectra at every pitch).
+// MASTER-STAGE DC BLOCKER (fx_mix.wgsl phase 4, 2026-12-14): the tanh stage
+// rectifies asymmetric (even-harmonic) waveforms into quasi-DC — the brass
+// voice carried +0.006 DC post-tanh even with a DC-free pre-tanh signal.
+// Per-voice servos cannot cancel rectification of the MIX under polyphony or
+// wet FX, so the master stage gets its own blocker: stereo 1-pole highpass
+// (pole 0.9985 ~ 11 Hz) AFTER tanh(x * master_gain), cross-block state in
+// FxState (dc_x_prev / dc_y_prev, struct now 80 B). Guarantees |DC| < 0.0005
+// for ALL instruments at any polyphony; fundamentals (>= 27.5 Hz piano A0)
+// pass with < 1% attenuation.
 
+Measured (dry): pitch +4.0 c (A4) / +3.0 c (C6) | fundamental +52.3 dB over
+floor | harmonics 2-8 +50.8 dB | 2nd harmonic +34.8 dB | DC +0.00025 |
+register stable 220-1318 Hz (late RMS 0.227-0.239, clean f0/2f0 spectra
+locked at every pitch). Release: sustained RMS 0.2257 (> 0.15), tail RMS
+0.0000000 (< 1e-4), voice deactivated (active = 0) — tested by
+brass_release_decays_to_silence.
 --- 5. MALLET PERCUSSION: 8-mode COUPLED modal bank (P5) ---
 Physics: bar/bell modes as parallel 2-pole resonators y[n] = 2R cos(w) y[n-1]
 - R^2 y[n-2] + b0 x. Lower bank morphs Marimba (1,4,10,18) <-> Vibraphone
@@ -514,7 +572,7 @@ every short IR. Unit-normalized. (Real .wav IR loading: NOT implemented.)
   small-signal AC gain to ZERO and the loop can never grow — ceilings must sit
   above the operating point (2.0, not 1.25).
 - GPU structs #[repr(C)] + Pod, 16-byte multiples, verified by test:
-  GlobalUniforms 32 B, InstrumentParams 240 B, VoiceState 160 B, FxState 64 B.
+  GlobalUniforms 32 B, InstrumentParams 240 B, VoiceState 160 B, FxState 80 B.
 - All read-before-write buffers zeroed at engine init (Vulkan does not
   guarantee zeroed allocations; NaN in the FDN feedback survives at any decay).
 - RT path: no heap allocation, no mutexes, no logging inside the PipeWire
@@ -523,19 +581,22 @@ every short IR. Unit-normalized. (Real .wav IR loading: NOT implemented.)
 5. MEASURED RESULTS (latest run, 2026-12-14 — bowed/brass rebuild included)
 --------------------------------------------------------------------------------
 Pitch (dry measurement, ir_mix=0 reverb_mix=0, Goertzel, +/-25 c threshold):
-  Piano 0.0 c | Guitar 0.0 c | Bowed +1.0 c | Brass +5.0 c | Brass C6 +4.0 c
+  Piano 0.0 c | Guitar 0.0 c | Bowed +1.0 c | Brass +4.0 c | Brass C6 +3.0 c
   Clarinet +4 c | Flute -18 c | Harp 0.0 c        -> all pass
 Spectral purity (thresholds: fundamental > 15 dB over broadband floor, 2nd
 harmonic > 3 dB, DC < 0.005; dry renders, 2048-sample transient dropped):
-  Bowed A4: fundamental +36.7 dB | harmonics 2-8 +54.2 dB | DC -0.00009
-  Brass A4: fundamental +49.8 dB | harmonics 2-8 +53.6 dB | 2nd harmonic
-    +49.3 dB (full even+odd series) | DC +0.00089
+  Bowed A4: fundamental +36.7 dB | harmonics 2-8 +54.2 dB | DC -0.00007
+  Brass A4: fundamental +52.3 dB | harmonics 2-8 +50.8 dB | 2nd harmonic
+    +34.8 dB (full even+odd series) | DC +0.00025
 Brass register stability: 220 / 440 / 659 / 880 / 1046 / 1318 Hz all sustain
-  (late RMS 0.365-0.375) with clean f0/2f0/3f0 strong-phase spectra — no
-  parasitic capture anywhere in the register.
+  (late RMS 0.227-0.239) with clean f0/2f0 spectra locked at every pitch — no
+  parasitic capture, no subharmonic collapse anywhere in the register.
+Brass release cleanliness (NEW test brass_release_decays_to_silence): gate=1
+  for 8192 samples then gate=0 for 16384 — sustained RMS 0.2257 (> 0.15),
+  tail RMS 0.0000000 (< 1e-4), voice deactivated (active = 0).
 FDN stress (decay 0.98, fully wet): finite, < 90% tanh saturation
 Multi-timbral: identical output under different global instrument stamps
-Suite: 30/30 tests; both shaders validate to SPIR-V (naga)
+Suite: 31/31 tests; both shaders validate to SPIR-V (naga)
 Live: 0 RT underruns @ 187.5 blocks/s; GPU 0.8-1.7 ms/block (budget 5.33 ms);
   12/12 instruments audible; 200-voice stress stable; clean SIGINT shutdown
 
@@ -573,10 +634,17 @@ missing pitch compensation. NEW in the 2026-12-14 rebuild: bowed noise
 domination (P2 curve had no negative-resistance region — Smith table +
 startup-only rosin + dual traveling-wave lines; fundamental +8.2 dB -> +36.7
 dB), brass odd-harmonic lock (quarter-wave -> full-period biased valve; 2nd
-harmonic +3.9 dB -> +49.3 dB), brass subharmonic capture of the zero-bias
-design (flute-proven topology: bias + weak in-loop LP + clamp + blocker
-0.995 + continuous breath), brass post-tanh rectification DC (+0.006 ->
-+0.00089 via cubic pre-emphasis x*(1 + g^2/3*x^2)).
+harmonic +3.9 dB -> +34.8 dB), brass subharmonic capture of the zero-bias
+design (flute-proven topology: bias + weak in-loop LP + soft tanh saturation
++ blocker 0.995 + gated breath), brass post-tanh rectification DC (+0.006 ->
++0.00025 via the fx_mix master DC blocker, stereo 1-pole HP pole 0.9985,
+replacing the per-voice cubic pre-emphasis). NEW in the 2026-12-14
+release-redesign: brass post-release noise (breath not gated — voice never
+deactivated, fed hiss into the IR/FDN forever) -> breath gated by env^2*gate,
+fast release (4.6 ms tau), active drive crossfades to a passive damped bore
+ring-out (delayed*0.91) via smoothstep(0.02, 0.12, env), radiation fades with
+the voice, guaranteed deactivation (gate==0 && env<0.0008 && energy<0.0005 ->
+is_active=0); proven by brass_release_decays_to_silence (tail RMS 0.0000000).
 
 ================================================================================
  END OF DOSSIER

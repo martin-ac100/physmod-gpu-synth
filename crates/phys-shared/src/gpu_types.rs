@@ -342,6 +342,14 @@ pub struct FxState {
     /// Drum rotor phase in revolutions, [0,1) (horn phase is rotor_phase).
     pub drum_phase: f32,
     pub _p3: f32, // tail pad -> 64 B
+    /// Master-stage DC blocker state (added 2026-12-14 post-release review):
+    /// the stereo 1-pole highpass AFTER tanh(x * master_gain) that guarantees
+    /// |DC| < 0.0005 for ALL instruments at any polyphony — the per-voice
+    /// servos cannot cancel the master stage's rectification of mixed,
+    /// asymmetric waveforms. dc_x_prev = stereo x[n-1], dc_y_prev = stereo
+    /// y[n-1], updated once per block by fx_mix thread 0. -> 80 B total.
+    pub dc_x_prev: [f32; 2],
+    pub dc_y_prev: [f32; 2],
 }
 
 impl Default for FxState {
@@ -356,6 +364,8 @@ impl Default for FxState {
             drum_speed: 0.0,
             drum_phase: 0.0,
             _p3: 0.0,
+            dc_x_prev: [0.0; 2],
+            dc_y_prev: [0.0; 2],
         }
     }
 }
@@ -370,7 +380,7 @@ mod tests {
         assert_eq!(size_of::<GlobalUniforms>(), 32);
         assert_eq!(size_of::<InstrumentParams>(), 240);
         assert_eq!(size_of::<VoiceState>(), 160);
-        assert_eq!(size_of::<FxState>(), 64);
+        assert_eq!(size_of::<FxState>(), 80);
         assert_eq!(size_of::<GlobalUniforms>() % 16, 0);
         assert_eq!(size_of::<InstrumentParams>() % 16, 0);
         assert_eq!(size_of::<VoiceState>() % 16, 0);

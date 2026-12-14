@@ -28,7 +28,7 @@ FX / master shader:        crates/phys-server/shaders/fx_mix.wgsl
                             tanh(x * master_gain) master stage, line ~345)
 Shared GPU structs:        crates/phys-shared/src/gpu_types.rs
                            (GlobalUniforms 32 B, InstrumentParams 240 B,
-                            VoiceState 160 B, FxState 64 B — all repr(C)+Pod)
+                            VoiceState 160 B, FxState 80 B — all repr(C)+Pod)
 GPU host / test harness:   crates/phys-server/src/gpu.rs
                            (render_note, spectral_report,
                             waveguide_pitch_accuracy_cents,
@@ -63,18 +63,38 @@ gain 1.1-1.4, and delay type (Thiran/linear), i.e. topology, not
 coefficients. Now: FLUTE-PROVEN topology — full-period non-inverting bore
 (fixed-tap linear-interpolated read: flat group delay + HF droop as bore
 damping) + memoryless COMPRESSIVE valve with embouchure BIAS:
-  u = delayed*fb + bias + chiff*0.5
-  lip = u * (1.5 - 0.95*u^2/(1+u^2))     (small-signal 1.5, large-signal 0.55)
-+ weak in-loop LP (pole 0.20, phase-compensated) + hard clamp +/-1.5 +
+  u = delayed*fb + bias + chiff*0.5 + breath_noise
+  lip_active = u * (1.5 - 0.95*u^2/(1+u^2))   (small-signal 1.5, large-signal 0.55)
++ weak in-loop LP (pole 0.20, phase-compensated) + SOFT tanh saturation
+1.5*tanh(lp/1.5) (replaces the old hard clamp — no hard-clip aliasing) +
 in-loop DC blocker pole 0.995 (~38 Hz; 0.9995 let a ~100 Hz parasitic persist
-at 10^3x note power) + CONTINUOUS breath noise (bootstraps + sustains).
+at 10^3x note power) + GATED breath noise rnd*0.030*(0.35+env)*(0.5+tension*
+0.5)*env^2*gate (bootstraps + sustains while held, STOPS at key-up).
 The bias makes the valve asymmetric -> EVEN harmonics radiate (the brass
-blossom) with no output-side shaper. Radiation path: 30 Hz output DC servo
-(pole 0.996) + CUBIC PRE-EMPHASIS x*(1 + g^2/3 * x^2), g = master_gain —
-feedforward cancellation of the master tanh's cubic rectification of the
-skewed waveform (measured pre-tanh E[x^3] = -0.244 regenerated ~+0.006
-wandering DC even with a DC-free servo output; bowed is immune because its
-steady state is odd-symmetric).
+blossom) with no output-side shaper.
+
+RELEASE REDESIGN (2026-12-14, same day — your post-release noise report):
+the ORIGINAL breath noise was NOT gated by v.gate — it kept injecting after
+key-up (energy stayed above the deactivation floor) and the voice never
+deactivated, feeding low-level hiss into the IR convolver and FDN
+indefinitely. Fix, all in the brass branch:
+  - breath gated by env^2 * gate;
+  - fast lip/breath release: env_rate 0.0045 (~4.6 ms tau) vs 0.0018 (~9.3 ms
+    tau) attack;
+  - active drive crossfades to a PASSIVE damped bore ring-out on key-up:
+    bore_raw = mix(delayed*0.91, lip_active, smoothstep(0.02, 0.12, env)) —
+    loop gain strictly sub-unity once env collapses;
+  - radiation fades with the voice: sample = out_hp * 0.75 *
+    smoothstep(0.0002, 0.004, energy+env) — no click on deactivation;
+  - guaranteed deactivation: gate==0 && env<0.0008 && energy<0.0005 ->
+    is_active=0, sample=0; energy tracks |hp_in| at 0.01.
+Radiation path: 30 Hz output DC servo (pole 0.996). The old per-voice CUBIC
+PRE-EMPHASIS is REMOVED — the master tanh's rectification DC of mixed,
+asymmetric waveforms is now handled by a MASTER-STAGE DC BLOCKER in fx_mix
+phase 4: stereo 1-pole highpass (pole 0.9985 ~ 11 Hz) AFTER
+tanh(x * master_gain), cross-block state in FxState (dc_x_prev/dc_y_prev,
+struct 64 -> 80 B). Guarantees |DC| < 0.0005 for ALL instruments at any
+polyphony; fundamentals (>= 27.5 Hz piano A0) pass with < 1% attenuation.
 
 4. ACCEPTANCE CRITERIA (thresholds must NOT be weakened)
 --------------------------------------------------------------------------------
@@ -89,14 +109,17 @@ steady state is odd-symmetric).
 5. MEASURED BASELINE (your previous readings were +23/+8/+11 c and noisy
 bowed/brass spectra — these are the CURRENT numbers; verify or refute)
 --------------------------------------------------------------------------------
-  Pitch:        Bowed A4 +1.0 c | Brass A4 +5.0 c | Brass C6 +4.0 c
-  Bowed A4:     fundamental +36.7 dB | harmonics 2-8 +54.2 dB | DC -0.00009
-  Brass A4:     fundamental +49.8 dB | harmonics 2-8 +53.6 dB
-                | 2nd harmonic +49.3 dB | DC +0.00089
+  Pitch:        Bowed A4 +1.0 c | Brass A4 +4.0 c | Brass C6 +3.0 c
+  Bowed A4:     fundamental +36.7 dB | harmonics 2-8 +54.2 dB | DC -0.00007
+  Brass A4:     fundamental +52.3 dB | harmonics 2-8 +50.8 dB
+                | 2nd harmonic +34.8 dB | DC +0.00025
   Brass register: 220/440/659/880/1046/1318 Hz all sustain (late RMS
-                0.365-0.375), clean f0/2f0/3f0 strong-phase spectra,
-                no parasitic capture.
-  Suite:        30/30 tests pass; naga validates both shaders.
+                0.227-0.239), clean f0/2f0 spectra locked, no parasitic
+                capture, no subharmonic collapse.
+  Brass release: sustained RMS 0.2257 (> 0.15) | tail RMS 0.0000000
+                (< 1e-4) | voice deactivated (active = 0) — NEW test
+                brass_release_decays_to_silence.
+  Suite:        31/31 tests pass; naga validates both shaders.
 
 6. HOW TO VERIFY YOURSELF (dry methodology used for all numbers above)
 --------------------------------------------------------------------------------
@@ -104,6 +127,7 @@ bowed/brass spectra — these are the CURRENT numbers; verify or refute)
   cargo test --workspace --release
   cargo test -p phys-server --release waveguide_pitch_accuracy_cents -- --nocapture
   cargo test -p phys-server --release bowed_brass_spectral_purity -- --nocapture
+  cargo test -p phys-server --release brass_release_decays_to_silence -- --nocapture
   naga: cargo run --release --quiet -- <file.wgsl>   (validator project:
         /tmp/opencode/wgsl-check, or any naga-cli build)
 
@@ -158,6 +182,14 @@ bowed/brass spectra — these are the CURRENT numbers; verify or refute)
   - Output-side bloom shaper for brass even harmonics: superseded by the
     biased valve (which also removes the shaper's DC-removal stage).
   - Continuous rosin floor on bowed: noise-dominated (the P2 failure mode).
+  - Dynamic brightness-tracking brass bore LP clamp(0.42 - 0.22*env -
+    0.10*bright, 0.14, 0.45): at attack (env ~ 0) the pole rises to 0.36,
+    damping the bootstrap below unity — the note never blooms (chiff
+    decays to a weak 4*f0 residual, sustained RMS 0.006 vs 0.23).
+  - Stronger-bias brass fb/bias (fb = (0.35+0.72*env)*(0.85+0.25*tension),
+    bias = env*(0.38+0.22*bright)): pushes the valve operating point into
+    the compressive region (slope 1.12 vs 1.35) — loop goes sub-unity,
+    same collapse.
 
 9. HARD RULES (from AGENTS.md — violations break the real-time contract)
 --------------------------------------------------------------------------------

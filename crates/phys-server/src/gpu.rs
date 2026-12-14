@@ -1,7 +1,7 @@
 use anyhow::{bail, Result};
 use phys_shared::gpu_types::{
-    GlobalUniforms, InstrumentParams, VoiceState, BLOCK_SIZE, FDN_LEN, FX_RING_LEN, IR_LEN_MAX,
-    MAX_DELAY_LEN, MAX_VOICES,
+    FxState, GlobalUniforms, InstrumentParams, VoiceState, BLOCK_SIZE, FDN_LEN, FX_RING_LEN,
+    IR_LEN_MAX, MAX_DELAY_LEN, MAX_VOICES,
 };
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ pub const FX_WGSL: &str = include_str!("../shaders/fx_mix.wgsl");
 const VOICE_STATE_BYTES: u64 = (MAX_VOICES * std::mem::size_of::<VoiceState>()) as u64;
 const STEREO_OUT_BYTES: u64 = (BLOCK_SIZE * 2 * std::mem::size_of::<f32>()) as u64;
 const FDN_BYTES: u64 = (8 * FDN_LEN * std::mem::size_of::<f32>()) as u64;
-const FX_STATE_BYTES: u64 = 64; // FxState: write_pos + rotor_phase + 2 pads + 8 FDN damping states + Leslie motor states
+const FX_STATE_BYTES: u64 = std::mem::size_of::<FxState>() as u64; // FxState: write_pos + rotor_phase + 2 pads + 8 FDN damping states + Leslie motor states + stereo master-DC-blocker state (80 B)
 
 /// GPU physical modeling engine: two-pass wgpu/Vulkan compute pipeline.
 ///
@@ -184,7 +184,7 @@ impl GpuSynthEngine {
         // for driver-independent determinism. delay_buf needs no init: every
         // read of it is age-guarded by the shaders.
         let zero_f32: Vec<f32> = vec![0.0; (FDN_BYTES / 4) as usize]; // 65536 floats
-        queue.write_buffer(&fx_state_buf, 0, bytemuck::cast_slice(&zero_f32[..16])); // 64 bytes
+        queue.write_buffer(&fx_state_buf, 0, bytemuck::cast_slice(&zero_f32[..(FX_STATE_BYTES / 4) as usize])); // 80 bytes
         queue.write_buffer(&fx_history_buf, 0, bytemuck::cast_slice(&zero_f32[..FX_RING_LEN * 2])); // 16384*2 floats
         queue.write_buffer(&fdn_lines_buf, 0, bytemuck::cast_slice(&zero_f32)); // 8*8192 floats
         queue.write_buffer(&ir_buf, 0, bytemuck::cast_slice(&zero_f32[..IR_LEN_MAX]));
@@ -1088,6 +1088,73 @@ mod tests {
             rbr.second_db > 3.0,
             "brass lacks even harmonics (quarter-wave odd-lock?): 2nd harmonic {:+.1} dB over floor (want > 3)",
             rbr.second_db
+        );
+    }
+
+    /// Brass release cleanliness (2026-12-14 post-review): the sustained
+    /// voice must decay to silence after key-up and the voice must
+    /// deactivate — no lingering breath hiss feeding the IR/FDN bus.
+    /// (The spectral-purity test holds gate=1 for the whole render, which
+    /// is exactly why the post-release noise slipped past it.)
+    #[tokio::test]
+    async fn brass_release_decays_to_silence() {
+        let mut engine = match GpuSynthEngine::new().await {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("GPU unavailable in test environment, skipping: {e}");
+                return;
+            }
+        };
+        let mut p = InstrumentParams::default();
+        p.ir_mix = 0.0;
+        p.reverb_mix = 0.0;
+        let globals = GlobalUniforms {
+            instrument: InstrumentKind::Brass as u32,
+            ..Default::default()
+        };
+        let mut voices = [VoiceState::default(); MAX_VOICES];
+        voices[0] = VoiceState {
+            freq_hz: 440.0,
+            velocity: 0.9,
+            gate: 1,
+            active: 1,
+            exciter_samples: 300,
+            rng_state: 0x12345678,
+            energy: 1.0,
+            instrument: InstrumentKind::Brass as u32,
+            ..Default::default()
+        };
+        // 8192 samples held (32 blocks), then key-up for 16384 (64 blocks).
+        let mut out = [0.0f32; BLOCK_SIZE * 2];
+        let mut samples = Vec::with_capacity(96 * BLOCK_SIZE);
+        for block in 0..96u32 {
+            voices[0].gate = if block < 32 { 1 } else { 0 };
+            engine
+                .render_block(&globals, &p, &mut voices, &mut out)
+                .expect("render_block failed");
+            for i in 0..BLOCK_SIZE {
+                samples.push(out[2 * i]);
+            }
+        }
+        let rms = |w: &[f32]| (w.iter().map(|x| x * x).sum::<f32>() / w.len() as f32).sqrt();
+        let sust = rms(&samples[4096..8192]);
+        let tail = rms(&samples[20480..24576]);
+        eprintln!(
+            "brass release: sustained RMS {sust:.4} | tail RMS {tail:.7} | active {}",
+            voices[0].active
+        );
+        assert!(
+            sust > 0.15,
+            "brass sustained level collapsed: RMS {sust:.4} (want > 0.15)"
+        );
+        assert!(
+            tail < 1e-4,
+            "brass release tail not silent: RMS {tail:.7} (want < 1e-4)"
+        );
+        assert_eq!(
+            voices[0].active, 0,
+            "brass voice never deactivated after release (active = {})",
+            voices[0].active
         );
     }
 
