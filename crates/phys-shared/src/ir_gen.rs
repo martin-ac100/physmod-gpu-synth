@@ -207,6 +207,118 @@ fn synth_modal_ir(ir: &mut [f32], modes: &[(f32, f32, f32)]) {
     }
 }
 
+/// Map InstrumentKind to its optional WAV filename under `irs/`.
+pub fn ir_filename(instrument: InstrumentKind) -> &'static str {
+    match instrument {
+        InstrumentKind::Piano => "piano.wav",
+        InstrumentKind::ElectricGuitar => "electric_guitar.wav",
+        InstrumentKind::Organ => "organ.wav",
+        InstrumentKind::BowedStrings => "bowed_strings.wav",
+        InstrumentKind::Brass => "brass.wav",
+        InstrumentKind::Mallet => "mallet.wav",
+        InstrumentKind::Clarinet => "clarinet.wav",
+        InstrumentKind::Flute => "flute.wav",
+        InstrumentKind::Timpani => "timpani.wav",
+        InstrumentKind::Rhodes => "rhodes.wav",
+        InstrumentKind::Glockenspiel => "glockenspiel.wav",
+        InstrumentKind::Harp => "harp.wav",
+    }
+}
+
+/// Load a mono/stereo WAV IR (f32 or int PCM), downmix to mono, linear-resample
+/// to 48 kHz if the source rate differs, fit to `target_len` (truncate with a
+/// 16-sample cosine tail fade, or zero-pad), reject non-finite/silent files,
+/// and L2-normalize (sqrt(sum(x^2)) == 1) to MATCH generate_ir's convention.
+pub fn load_ir_wav(path: &std::path::Path, target_len: usize) -> Result<Vec<f32>, String> {
+    let mut reader = hound::WavReader::open(path).map_err(|e| e.to_string())?;
+    let spec = reader.spec();
+    let channels = spec.channels.max(1) as usize;
+
+    let raw: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => reader
+            .samples::<f32>()
+            .map(|s| s.map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()?,
+        hound::SampleFormat::Int => {
+            let scale = (1_i64 << (spec.bits_per_sample.saturating_sub(1))) as f32;
+            reader
+                .samples::<i32>()
+                .map(|s| s.map(|v| v as f32 / scale).map_err(|e| e.to_string()))
+                .collect::<Result<Vec<_>, _>>()?
+        }
+    };
+    if raw.is_empty() {
+        return Err("Empty WAV IR".to_string());
+    }
+
+    // Downmix to mono
+    let mut mono = Vec::with_capacity(raw.len() / channels);
+    for frame in raw.chunks(channels) {
+        let sum: f32 = frame.iter().copied().sum();
+        mono.push(sum / channels as f32);
+    }
+
+    // Linear resample to 48 kHz if the source rate differs
+    let resampled = if spec.sample_rate != SAMPLE_RATE as u32 && spec.sample_rate > 0 {
+        let ratio = spec.sample_rate as f64 / SAMPLE_RATE as f64;
+        let out_len = ((mono.len() as f64 / ratio).ceil() as usize).min(target_len);
+        (0..out_len)
+            .map(|i| {
+                let pos = i as f64 * ratio;
+                let idx = (pos.floor() as usize).min(mono.len() - 1);
+                let next = (idx + 1).min(mono.len() - 1);
+                let frac = (pos - idx as f64) as f32;
+                mono[idx] * (1.0 - frac) + mono[next] * frac
+            })
+            .collect::<Vec<f32>>()
+    } else {
+        mono
+    };
+
+    // Fit to target_len (truncate with 16-sample cosine fade, or zero-pad)
+    let mut out = vec![0.0_f32; target_len];
+    let copy_len = resampled.len().min(target_len);
+    out[..copy_len].copy_from_slice(&resampled[..copy_len]);
+    if resampled.len() > target_len && target_len >= 16 {
+        for k in 0..16 {
+            let w = 0.5 * (1.0 + (std::f32::consts::PI * (k as f32 + 1.0) / 16.0).cos());
+            out[target_len - 16 + k] *= w;
+        }
+    }
+
+    // Reject silent / non-finite files, then L2-normalize (matches generate_ir).
+    if !out.iter().all(|x| x.is_finite()) {
+        return Err("Non-finite samples in WAV IR".to_string());
+    }
+    let norm = out.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm < 1e-6 {
+        return Err("Silent WAV IR".to_string());
+    }
+    for x in &mut out {
+        *x /= norm;
+    }
+    Ok(out)
+}
+
+/// Try `ir_dir/<slug>.wav`; fall back cleanly to procedural `generate_ir`.
+/// Returns ([f32; IR_LEN_MAX], from_wav): the IR buffer upload_ir expects, plus
+/// whether it came from a WAV file. target_len is derived per instrument
+/// (Piano => IR_LEN_MAX, else => IR_LEN); the WAV is copied into the front of
+/// the 2048 buffer and the remainder stays zero.
+pub fn load_or_generate_ir(instrument: InstrumentKind, ir_dir: &std::path::Path) -> ([f32; IR_LEN_MAX], bool) {
+    let path = ir_dir.join(ir_filename(instrument));
+    let target_len = if instrument == InstrumentKind::Piano { IR_LEN_MAX } else { IR_LEN };
+    if path.exists() {
+        if let Ok(ir) = load_ir_wav(&path, target_len) {
+            let mut out = [0.0_f32; IR_LEN_MAX];
+            let n = ir.len().min(IR_LEN_MAX);
+            out[..n].copy_from_slice(&ir[..n]);
+            return (out, true);
+        }
+    }
+    (generate_ir(instrument), false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,5 +377,79 @@ mod tests {
             "guitar IR should be zero beyond {} taps",
             IR_LEN
         );
+    }
+
+    fn write_test_wav_i16_stereo(path: &std::path::Path) {
+        let spec = hound::WavSpec { channels: 2, sample_rate: 48000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut w = hound::WavWriter::create(path, spec).unwrap();
+        for i in 0..512 {
+            let t = i as f32 / 48000.0;
+            let v = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * (1.0 - i as f32 / 600.0).max(0.0);
+            let s = (v * 16000.0) as i16;
+            let s2 = ((v * 0.9) * 16000.0) as i16;
+            w.write_sample(s).unwrap();
+            w.write_sample(s2).unwrap();
+        }
+        w.finalize().unwrap();
+    }
+
+    fn write_test_wav_f32_mono_44k1(path: &std::path::Path) {
+        let spec = hound::WavSpec { channels: 1, sample_rate: 44100, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+        let mut w = hound::WavWriter::create(path, spec).unwrap();
+        for i in 0..500 {
+            let t = i as f32 / 44100.0;
+            let v = (2.0 * std::f32::consts::PI * 330.0 * t).sin() * (1.0 - i as f32 / 600.0).max(0.0);
+            w.write_sample(v).unwrap();
+        }
+        w.finalize().unwrap();
+    }
+
+    #[test]
+    fn test_load_ir_wav_i16_stereo_48k() {
+        let path = std::env::temp_dir().join(format!("p91_test_i16_{}.wav", std::process::id()));
+        write_test_wav_i16_stereo(&path);
+        let ir = load_ir_wav(&path, IR_LEN).expect("load ok");
+        assert_eq!(ir.len(), IR_LEN);
+        assert!(ir.iter().all(|x| x.is_finite()));
+        let norm: f32 = ir.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-3, "L2 norm {norm}");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn test_load_ir_wav_f32_mono_44k1() {
+        let path = std::env::temp_dir().join(format!("p91_test_f32_{}.wav", std::process::id()));
+        write_test_wav_f32_mono_44k1(&path);
+        let ir = load_ir_wav(&path, IR_LEN).expect("load ok");
+        assert_eq!(ir.len(), IR_LEN);
+        assert!(ir.iter().all(|x| x.is_finite()));
+        let norm: f32 = ir.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-3, "L2 norm {norm}");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn test_load_or_generate_ir_missing_file_falls_back() {
+        let empty = std::env::temp_dir().join(format!("p91_empty_{}", std::process::id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        let (ir, from_wav) = load_or_generate_ir(InstrumentKind::ElectricGuitar, &empty);
+        assert!(!from_wav);
+        let proc = generate_ir(InstrumentKind::ElectricGuitar);
+        for (a, b) in ir.iter().zip(proc.iter()) {
+            assert_eq!(a, b);
+        }
+        std::fs::remove_dir_all(&empty).ok();
+    }
+
+    #[test]
+    fn test_load_or_generate_ir_uses_wav_when_present() {
+        let dir = std::env::temp_dir().join(format!("p91_ir_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_test_wav_i16_stereo(&dir.join("electric_guitar.wav"));
+        let (ir, from_wav) = load_or_generate_ir(InstrumentKind::ElectricGuitar, &dir);
+        assert!(from_wav);
+        let norm: f32 = ir.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-3);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

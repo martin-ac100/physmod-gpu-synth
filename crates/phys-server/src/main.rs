@@ -10,7 +10,7 @@ use phys_shared::{
         BLOCK_SIZE, GlobalUniforms, InstrumentKind, InstrumentParams, SAMPLE_RATE,
     },
     ipc::{FullSynthState, ServerMsg},
-    ir_gen::generate_ir,
+    ir_gen::load_or_generate_ir,
 };
 use std::sync::{
     atomic::{AtomicU32, AtomicU64, Ordering},
@@ -141,7 +141,9 @@ async fn main() -> Result<()> {
             return Ok(());
         }
     };
-    engine.upload_ir(&generate_ir(InstrumentKind::Piano));
+    let (piano_ir, piano_from_wav) = load_or_generate_ir(InstrumentKind::Piano, std::path::Path::new("irs"));
+    info!("IR for Piano: {}", if piano_from_wav { "wav" } else { "procedural" });
+    engine.upload_ir(&piano_ir);
     spawn_render_thread(engine, cmd_rx, audio_tx, shared.clone());
 
     // --- MIDI input ---
@@ -251,7 +253,9 @@ fn spawn_render_thread(
                             instrument = kind;
                             globals.instrument = kind as u32;
                             // Automatic IR switching: Soundboard / 4x12 Cab / Body / ...
-                            engine.upload_ir(&generate_ir(kind));
+                            let (ir, from_wav) = load_or_generate_ir(kind, std::path::Path::new("irs"));
+                            info!("IR for {:?}: {}", kind, if from_wav { "wav" } else { "procedural" });
+                            engine.upload_ir(&ir);
                             display_dirty = true;
                         }
                         SynthCommand::UpdateParams(p) => {
