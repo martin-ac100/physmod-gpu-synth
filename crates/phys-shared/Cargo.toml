@@ -1,0 +1,8 @@
+[package]
+name = "phys-shared"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+serde.workspace = true

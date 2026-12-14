@@ -1,0 +1,186 @@
+================================================================================
+ PHYSMOD-GPU-SYNTH v2 — EXTERNAL RE-EVALUATION BRIEF
+ For an external agent reviewing the physics-modelling algorithms.
+ Prepared 2026-12-14, after the bowed-string and brass rebuild.
+================================================================================
+
+1. MISSION
+--------------------------------------------------------------------------------
+Re-evaluate the physics-modelling algorithms of physmod-gpu-synth-v2, a
+256-voice polyphonic GPU physical-modelling synthesizer in Rust (Vulkan
+compute shaders via wgpu). Priority order:
+
+  a. INSTRUMENT 3 (Bowed Strings) and INSTRUMENT 4 (Brass) — rebuilt
+     2026-12-14 around your previous review's proposed models. Verify the
+     rebuild against the acceptance criteria below and report readings.
+  b. The remaining 10 instruments (regression check) — the rebuild touched
+     only these two branches of phys_synth.wgsl plus shared documentation.
+  c. Open items (section 7) if you want to propose the next work package.
+
+2. WHERE EVERYTHING IS
+--------------------------------------------------------------------------------
+Workspace root:            physmod-gpu-synth-v2/
+Voice physics shader:      crates/phys-server/shaders/phys_synth.wgsl
+                           (instrument 3 = bowed branch ~line 460,
+                            instrument 4 = brass branch ~line 564)
+FX / master shader:        crates/phys-server/shaders/fx_mix.wgsl
+                           (dry mix, IR convolution, 8-ch FDN, Leslie,
+                            tanh(x * master_gain) master stage, line ~345)
+Shared GPU structs:        crates/phys-shared/src/gpu_types.rs
+                           (GlobalUniforms 32 B, InstrumentParams 240 B,
+                            VoiceState 160 B, FxState 64 B — all repr(C)+Pod)
+GPU host / test harness:   crates/phys-server/src/gpu.rs
+                           (render_note, spectral_report,
+                            waveguide_pitch_accuracy_cents,
+                            bowed_brass_spectral_purity)
+Full algorithm dossier:    physmod-eval-dossier.txt  (verbatim WGSL + physics)
+Physics documentation:     PHYSICS.md                (sections 4 and 5 = bowed/brass)
+Architecture rules:        AGENTS.md                 (RT + GPU invariants)
+
+3. WHAT CHANGED 2026-12-14 (the rebuild you should scrutinize)
+--------------------------------------------------------------------------------
+BOWED (instrument 3) — was: McIntyre-Schumacher serial waveguide, two-segment
+bow table, continuous rosin, output differentiator. Measured failure: rosin
+noise resonating in the loop comb, fundamental only +8.2 dB over floor (the
+old curve's slope at dv->0 was 0.05 — no negative-resistance region, no
+self-start). Now: TWO 1024-sample traveling-wave sub-lines (bridge/nut, sub-
+mask 1023), each end -1 inversion, bow = scattering junction between them
+(v_str = sum of both returning waves; loop delay = full period; inversions
+cancel -> phase closes at f0). Smith friction curve R(dv) = clamp((|dv*slope|
++0.75)^-4, 0.01, 0.98) with a negative-slope slip region (negative
+resistance). Rosin ONLY during the first 512 samples. Soft tanh bounds.
+DC servo pole 0.998 on the bridge-bound wave. Warm in-loop-LP output (no
+differentiator). Pitch floor ~47 Hz.
+
+BRASS (instrument 4) — was: P3 quarter-wave loop (half-period delay +
+mouth-subtraction inversion), which locked ODD multiples (2nd harmonic +3.9
+dB). Your 2-pole lip-resonator variant was implemented and measured: a
+frequency-selective element in the phase path closes the loop at only ONE
+frequency — pitch swept out of +/-150 c. The zero-bias odd-symmetric valve
+(the "obvious" DC fix) fell to a SELF-EXCITED subharmonic capture above
+~300 Hz — proven robust against valve curve, tanh bound, seed type, loop
+gain 1.1-1.4, and delay type (Thiran/linear), i.e. topology, not
+coefficients. Now: FLUTE-PROVEN topology — full-period non-inverting bore
+(fixed-tap linear-interpolated read: flat group delay + HF droop as bore
+damping) + memoryless COMPRESSIVE valve with embouchure BIAS:
+  u = delayed*fb + bias + chiff*0.5
+  lip = u * (1.5 - 0.95*u^2/(1+u^2))     (small-signal 1.5, large-signal 0.55)
++ weak in-loop LP (pole 0.20, phase-compensated) + hard clamp +/-1.5 +
+in-loop DC blocker pole 0.995 (~38 Hz; 0.9995 let a ~100 Hz parasitic persist
+at 10^3x note power) + CONTINUOUS breath noise (bootstraps + sustains).
+The bias makes the valve asymmetric -> EVEN harmonics radiate (the brass
+blossom) with no output-side shaper. Radiation path: 30 Hz output DC servo
+(pole 0.996) + CUBIC PRE-EMPHASIS x*(1 + g^2/3 * x^2), g = master_gain —
+feedforward cancellation of the master tanh's cubic rectification of the
+skewed waveform (measured pre-tanh E[x^3] = -0.244 regenerated ~+0.006
+wandering DC even with a DC-free servo output; bowed is immune because its
+steady state is odd-symmetric).
+
+4. ACCEPTANCE CRITERIA (thresholds must NOT be weakened)
+--------------------------------------------------------------------------------
+  - Pitch within +/-25 cents of the requested frequency (Goertzel, dry).
+  - Strong fundamental peak > 15 dB above the broadband noise floor.
+  - Brass radiates the FULL harmonic series: 2nd harmonic > 3 dB over floor
+    (even + odd).
+  - |DC| < 0.005 in the sustained render.
+  - Both shaders validate in naga; VoiceState stays 160 B; no other
+    instrument's behaviour changes.
+
+5. MEASURED BASELINE (your previous readings were +23/+8/+11 c and noisy
+bowed/brass spectra — these are the CURRENT numbers; verify or refute)
+--------------------------------------------------------------------------------
+  Pitch:        Bowed A4 +1.0 c | Brass A4 +5.0 c | Brass C6 +4.0 c
+  Bowed A4:     fundamental +36.7 dB | harmonics 2-8 +54.2 dB | DC -0.00009
+  Brass A4:     fundamental +49.8 dB | harmonics 2-8 +53.6 dB
+                | 2nd harmonic +49.3 dB | DC +0.00089
+  Brass register: 220/440/659/880/1046/1318 Hz all sustain (late RMS
+                0.365-0.375), clean f0/2f0/3f0 strong-phase spectra,
+                no parasitic capture.
+  Suite:        30/30 tests pass; naga validates both shaders.
+
+6. HOW TO VERIFY YOURSELF (dry methodology used for all numbers above)
+--------------------------------------------------------------------------------
+  cargo check --workspace
+  cargo test --workspace --release
+  cargo test -p phys-server --release waveguide_pitch_accuracy_cents -- --nocapture
+  cargo test -p phys-server --release bowed_brass_spectral_purity -- --nocapture
+  naga: cargo run --release --quiet -- <file.wgsl>   (validator project:
+        /tmp/opencode/wgsl-check, or any naga-cli build)
+
+  Render methodology (already encoded in render_note / spectral_report in
+  crates/phys-server/src/gpu.rs):
+    - DRY params: ir_mix = 0, reverb_mix = 0 (only dry mix + tanh remain).
+    - Voice 0, velocity 0.9, gate held, 16384 samples at 48 kHz.
+    - Drop the first 2048 samples (attack transient).
+    - Noise floor = mean Goertzel power at 40 probes over 400-8000 Hz,
+      excluding +/-45 Hz around harmonics k=1..18 of f0.
+    - DC = mean of the remaining window.
+  Goertzel caveats we measured the hard way: 512-sample windows have ~94 Hz
+  resolution — "parasitic at 232 Hz" readings were leakage artifacts. Use
+  4096+-sample windows for authoritative peak identification.
+  Shader edits require `cargo build --release` (shaders are embedded via
+  include_str!); run the server from the workspace root.
+
+7. OPEN ITEMS (proposed next work packages — not started)
+--------------------------------------------------------------------------------
+  a. T60-normalized decay: decay = 0.001^(period_samples/(t60_sec*sr)) with
+     a per-register T60 target; pitch-scaled mode decay for
+     mallet/timpani/rhodes/glockenspiel (currently T60 ~ 1/f0: treble dies
+     faster than bass — physical direction, extreme magnitude).
+  b. Real .wav IR loader (e.g. hound crate) for cab/soundboard/body IRs
+     (all IRs are currently procedural).
+  c. Sympathetic string resonance: small fraction of the mix bus fed into
+     held/sustain-pedaled voices' delay lines.
+  d. Human micro-drift: +/-0.5-1.5 c per-voice detune + velocity-induced
+     pitch stretch on initial strike (20-40 ms).
+  e. Leslie spectral crossover (~800 Hz horn/drum split) — P7 has ballistic
+     dual-rotor Doppler but full-band summing.
+  f. Piano: stiffness B scaled with pitch; 3 physically coupled strings
+     (unison is currently synthetic detuned sines gated by string energy).
+  g. Organ: free-running wheels with staggered drawbar attacks.
+  h. Guitar: ADAA/oversampling on the tube-preamp stage.
+
+8. MEASURED-AND-REJECTED — DO NOT RE-PROPOSE THESE VARIANTS
+--------------------------------------------------------------------------------
+  - Quarter-wave brass loop: odd-harmonic lock only (2nd harm +3.9 dB).
+  - 2-pole lip resonator in the brass phase path: single-frequency loop
+    closure, pitch sweeps out of tolerance.
+  - Zero-bias odd-symmetric brass valve: self-excited ~0.35*f0 subharmonic
+    capture above ~300 Hz (topology-level failure; immune to coefficient
+    changes).
+  - Brass bias + slow in-loop blocker (pole >= 0.999): 60-120 Hz motorboat
+    capture at 10^4x note power.
+  - Sub-unity forced-resonator brass (flute-style gain < 1): clean but ~30x
+    too quiet (RMS 0.009).
+  - Delay-line dispersion (Thiran eta) as the sole cause of the zero-bias
+    capture: DISPROVEN — linear-interpolated read changed nothing (440 Hz:
+    0.0668 vs 0.0673 RMS).
+  - Output-side bloom shaper for brass even harmonics: superseded by the
+    biased valve (which also removes the shaper's DC-removal stage).
+  - Continuous rosin floor on bowed: noise-dominated (the P2 failure mode).
+
+9. HARD RULES (from AGENTS.md — violations break the real-time contract)
+--------------------------------------------------------------------------------
+  - Audio thread (audio.rs): no heap allocation, no mutexes/blocking
+    channels, no logging inside the PipeWire callback.
+  - GPU structs shared with WGSL: repr(C) + Pod + Zeroable, sizes at
+    16-byte multiples (verified by cargo test -p phys-shared).
+  - Ring masks: delay_lines & 2047 (brass/bowed sub-lines & 1023 where
+    noted), fx_history & 16383, fdn_lines & 8191. Age-guard all delay reads.
+  - Every sustaining wind loop carries a DC blocker; read-before-write
+    buffers are zeroed at engine init.
+
+10. REPORTING FORMAT WE WANT BACK
+--------------------------------------------------------------------------------
+For each instrument/condition you test, report:
+  - Goertzel pitch in cents (window size stated),
+  - fundamental and 2nd-harmonic peaks in dB over the measured floor,
+  - harmonic series content (k = 1..8),
+  - DC of the sustained window,
+  - any parasitic peaks (frequency + dB over floor, window size >= 4096).
+Exact coefficients matter: if a voice is marginal, give us the measured
+reading plus the coefficient you would change, and we will dial it in.
+
+================================================================================
+ END OF BRIEF
+================================================================================

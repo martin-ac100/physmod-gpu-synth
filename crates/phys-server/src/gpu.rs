@@ -1,0 +1,1160 @@
+use anyhow::{bail, Result};
+use phys_shared::gpu_types::{
+    GlobalUniforms, InstrumentParams, VoiceState, BLOCK_SIZE, FDN_LEN, FX_RING_LEN, IR_LEN_MAX,
+    MAX_DELAY_LEN, MAX_VOICES,
+};
+use std::time::{Duration, Instant};
+
+pub const SYNTH_WGSL: &str = include_str!("../shaders/phys_synth.wgsl");
+pub const FX_WGSL: &str = include_str!("../shaders/fx_mix.wgsl");
+
+const VOICE_STATE_BYTES: u64 = (MAX_VOICES * std::mem::size_of::<VoiceState>()) as u64;
+const STEREO_OUT_BYTES: u64 = (BLOCK_SIZE * 2 * std::mem::size_of::<f32>()) as u64;
+const FDN_BYTES: u64 = (8 * FDN_LEN * std::mem::size_of::<f32>()) as u64;
+const FX_STATE_BYTES: u64 = 64; // FxState: write_pos + rotor_phase + 2 pads + 8 FDN damping states + Leslie motor states
+
+/// GPU physical modeling engine: two-pass wgpu/Vulkan compute pipeline.
+///
+/// Pass 1 (`phys_synth.wgsl`): 64 voice threads run the per-instrument physical
+/// models (waveguides, modal banks, lip reeds) into `voice_out`.
+/// Pass 2 (`fx_mix.wgsl`): mixdown + tube amp + 256-tap IR FIR + Doppler Leslie +
+/// stereo reverb into `stereo_out`.
+///
+/// All GPU polling happens on the render thread, never in the RT audio callback.
+pub struct GpuSynthEngine {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    synth_pipeline: wgpu::ComputePipeline,
+    fx_pipeline: wgpu::ComputePipeline,
+    bg_synth: wgpu::BindGroup,
+    bg_fx: wgpu::BindGroup,
+    globals_buf: wgpu::Buffer,
+    params_buf: wgpu::Buffer,
+    voices_buf: wgpu::Buffer,
+    // Buffers below are referenced by the bind groups only (wgpu keeps them
+    // alive); the fields are retained for explicit ownership and future
+    // upload paths (e.g. re-zeroing delay lines after a panic).
+    #[allow(dead_code)]
+    delay_buf: wgpu::Buffer,
+    #[allow(dead_code)]
+    voice_out_buf: wgpu::Buffer,
+    ir_buf: wgpu::Buffer,
+    #[allow(dead_code)]
+    fx_history_buf: wgpu::Buffer,
+    #[allow(dead_code)]
+    fx_state_buf: wgpu::Buffer,
+    #[allow(dead_code)]
+    fdn_lines_buf: wgpu::Buffer,
+    stereo_out_buf: wgpu::Buffer,
+    readback_buf: wgpu::Buffer,
+    /// Wall-clock time of the most recent render_block (submit + GPU + readback).
+    pub last_gpu_us: u32,
+    /// Phase breakdown of the most recent render_block (tuning aid).
+    pub last_phases: RenderPhases,
+}
+
+/// Wall-clock phase timings for one render_block call (tuning aid; read by
+/// tests and future diagnostics).
+#[derive(Default, Debug, Clone, Copy)]
+#[allow(dead_code)]
+pub struct RenderPhases {
+    /// write_buffer uploads (globals, params, voices).
+    pub write_us: u32,
+    /// Command encoder creation + pass recording + copies.
+    pub encode_us: u32,
+    /// queue.submit.
+    pub submit_us: u32,
+    /// device.poll(Maintain::Wait) — blocks until GPU work completes.
+    pub poll_us: u32,
+    /// Mapped-range read + unmap.
+    pub read_us: u32,
+}
+
+impl GpuSynthEngine {
+    pub async fn new() -> Result<Self> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
+        let Some(adapter) = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+            })
+            .await
+        else {
+            bail!("no compatible GPU adapter found (Vulkan required)");
+        };
+
+        let (device, queue) = adapter
+            .request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("phys-device"),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await?;
+
+        // --- Shader modules (compiled from WGSL source at startup) ---
+        let synth_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("phys_synth.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(SYNTH_WGSL)),
+        });
+        let fx_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fx_mix.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(FX_WGSL)),
+        });
+
+        // --- Buffers ---
+        let storage = wgpu::BufferUsages::STORAGE;
+        let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("globals"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("params"),
+            size: std::mem::size_of::<InstrumentParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let voices_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("voices"),
+            size: VOICE_STATE_BYTES,
+            usage: storage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let delay_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("delay_lines"),
+            size: (MAX_VOICES * MAX_DELAY_LEN * std::mem::size_of::<f32>()) as u64,
+            usage: storage,
+            mapped_at_creation: false,
+        });
+        let voice_out_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("voice_out"),
+            size: (MAX_VOICES * BLOCK_SIZE * std::mem::size_of::<f32>()) as u64,
+            usage: storage,
+            mapped_at_creation: false,
+        });
+        let ir_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ir_taps"),
+            size: (IR_LEN_MAX * std::mem::size_of::<f32>()) as u64,
+            usage: storage | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let fx_history_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fx_history"),
+            size: (FX_RING_LEN * 2 * std::mem::size_of::<f32>()) as u64,
+            usage: storage | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let fx_state_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fx_state"),
+            size: FX_STATE_BYTES,
+            usage: storage | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let fdn_lines_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fdn_lines"),
+            size: FDN_BYTES,
+            usage: storage | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let stereo_out_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stereo_out"),
+            size: STEREO_OUT_BYTES,
+            usage: storage | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: STEREO_OUT_BYTES + VOICE_STATE_BYTES,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        // P1 review hardening (L1): Vulkan does NOT guarantee zeroed allocations,
+        // and these buffers are READ before their first writes land:
+        //  - fx_state: a garbage/NaN rotor_phase would NaN the entire Leslie path;
+        //  - fdn_lines: garbage entering the FDN feedback loop persists forever
+        //    (NaN survives feedback at any decay < 1);
+        //  - fx_history: read by the FIR / Leslie history taps on the first block;
+        //  - ir_taps: read until the first upload_ir.
+        // Zero them once at creation (engine init — heap is fine here, not RT)
+        // for driver-independent determinism. delay_buf needs no init: every
+        // read of it is age-guarded by the shaders.
+        let zero_f32: Vec<f32> = vec![0.0; (FDN_BYTES / 4) as usize]; // 65536 floats
+        queue.write_buffer(&fx_state_buf, 0, bytemuck::cast_slice(&zero_f32[..16])); // 64 bytes
+        queue.write_buffer(&fx_history_buf, 0, bytemuck::cast_slice(&zero_f32[..FX_RING_LEN * 2])); // 16384*2 floats
+        queue.write_buffer(&fdn_lines_buf, 0, bytemuck::cast_slice(&zero_f32)); // 8*8192 floats
+        queue.write_buffer(&ir_buf, 0, bytemuck::cast_slice(&zero_f32[..IR_LEN_MAX]));
+
+        // --- Bind group layouts ---
+        let uniform = || wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        let storage_rw = || wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: false },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        let storage_ro = || wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        let compute = || wgpu::ShaderStages::COMPUTE;
+
+        let layout_synth = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("synth-layout"),
+            entries: &[
+                // 0: globals uniform, 1: params uniform
+                wgpu::BindGroupLayoutEntry { binding: 0, visibility: compute(), ty: uniform(), count: None },
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: compute(), ty: uniform(), count: None },
+                // 2: voices rw, 3: delay_lines rw, 4: voice_out rw
+                wgpu::BindGroupLayoutEntry { binding: 2, visibility: compute(), ty: storage_rw(), count: None },
+                wgpu::BindGroupLayoutEntry { binding: 3, visibility: compute(), ty: storage_rw(), count: None },
+                wgpu::BindGroupLayoutEntry { binding: 4, visibility: compute(), ty: storage_rw(), count: None },
+            ],
+        });
+        let layout_fx = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fx-layout"),
+            entries: &[
+                // 0: globals uniform, 1: params uniform
+                wgpu::BindGroupLayoutEntry { binding: 0, visibility: compute(), ty: uniform(), count: None },
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: compute(), ty: uniform(), count: None },
+                // 2: voice_out ro, 3: ir_taps ro
+                wgpu::BindGroupLayoutEntry { binding: 2, visibility: compute(), ty: storage_ro(), count: None },
+                wgpu::BindGroupLayoutEntry { binding: 3, visibility: compute(), ty: storage_ro(), count: None },
+                // 4: fx_history rw, 5: fx_state rw, 6: stereo_out rw, 7: fdn_lines rw
+                wgpu::BindGroupLayoutEntry { binding: 4, visibility: compute(), ty: storage_rw(), count: None },
+                wgpu::BindGroupLayoutEntry { binding: 5, visibility: compute(), ty: storage_rw(), count: None },
+                wgpu::BindGroupLayoutEntry { binding: 6, visibility: compute(), ty: storage_rw(), count: None },
+                wgpu::BindGroupLayoutEntry { binding: 7, visibility: compute(), ty: storage_rw(), count: None },
+            ],
+        });
+
+        fn buf_res<'a>(b: &'a wgpu::Buffer) -> wgpu::BindingResource<'a> {
+            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: b,
+                offset: 0,
+                size: None,
+            })
+        }
+        let bg_synth = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("synth-bg"),
+            layout: &layout_synth,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buf_res(&globals_buf) },
+                wgpu::BindGroupEntry { binding: 1, resource: buf_res(&params_buf) },
+                wgpu::BindGroupEntry { binding: 2, resource: buf_res(&voices_buf) },
+                wgpu::BindGroupEntry { binding: 3, resource: buf_res(&delay_buf) },
+                wgpu::BindGroupEntry { binding: 4, resource: buf_res(&voice_out_buf) },
+            ],
+        });
+        let bg_fx = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fx-bg"),
+            layout: &layout_fx,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buf_res(&globals_buf) },
+                wgpu::BindGroupEntry { binding: 1, resource: buf_res(&params_buf) },
+                wgpu::BindGroupEntry { binding: 2, resource: buf_res(&voice_out_buf) },
+                wgpu::BindGroupEntry { binding: 3, resource: buf_res(&ir_buf) },
+                wgpu::BindGroupEntry { binding: 4, resource: buf_res(&fx_history_buf) },
+                wgpu::BindGroupEntry { binding: 5, resource: buf_res(&fx_state_buf) },
+                wgpu::BindGroupEntry { binding: 6, resource: buf_res(&stereo_out_buf) },
+                wgpu::BindGroupEntry { binding: 7, resource: buf_res(&fdn_lines_buf) },
+            ],
+        });
+
+        let pipeline_layout_synth = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("synth-pipeline-layout"),
+            bind_group_layouts: &[&layout_synth],
+            push_constant_ranges: &[],
+        });
+        let pipeline_layout_fx = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fx-pipeline-layout"),
+            bind_group_layouts: &[&layout_fx],
+            push_constant_ranges: &[],
+        });
+        let synth_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("phys_synth_pipeline"),
+            layout: Some(&pipeline_layout_synth),
+            module: &synth_module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let fx_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("fx_mix_pipeline"),
+            layout: Some(&pipeline_layout_fx),
+            module: &fx_module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        Ok(Self {
+            device,
+            queue,
+            synth_pipeline,
+            fx_pipeline,
+            bg_synth,
+            bg_fx,
+            globals_buf,
+            params_buf,
+            voices_buf,
+            delay_buf,
+            voice_out_buf,
+            ir_buf,
+            fx_history_buf,
+            fx_state_buf,
+            fdn_lines_buf,
+            stereo_out_buf,
+            readback_buf,
+            last_gpu_us: 0,
+            last_phases: RenderPhases::default(),
+        })
+    }
+
+    /// Upload a new instrument impulse response (called on every `SetInstrument`).
+    /// The buffer is `IR_LEN_MAX` (2048) taps; the piano fills all of them, shorter
+    /// IRs zero-pad the tail (the shader's FIR loop bound matches the instrument).
+    pub fn upload_ir(&mut self, ir: &[f32; IR_LEN_MAX]) {
+        self.queue
+            .write_buffer(&self.ir_buf, 0, bytemuck::cast_slice(ir));
+    }
+
+    /// Render one fixed `BLOCK_SIZE` block: upload uniforms + voice states, run
+    /// both compute passes, then read back the stereo block and updated voice
+    /// states (GPU-owned DSP state lives in `voices`).
+    pub fn render_block(
+        &mut self,
+        globals: &GlobalUniforms,
+        params: &InstrumentParams,
+        voices: &mut [VoiceState; MAX_VOICES],
+        out_stereo: &mut [f32; BLOCK_SIZE * 2],
+    ) -> Result<()> {
+        let t0 = Instant::now();
+
+        self.queue.write_buffer(
+            &self.globals_buf,
+            0,
+            bytemuck::cast_slice(std::slice::from_ref(globals)),
+        );
+        self.queue.write_buffer(
+            &self.params_buf,
+            0,
+            bytemuck::cast_slice(std::slice::from_ref(params)),
+        );
+        self.queue
+            .write_buffer(&self.voices_buf, 0, bytemuck::cast_slice(&voices[..]));
+        let t_write = t0.elapsed();
+
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("synth-encoder"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("phys-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.synth_pipeline);
+            pass.set_bind_group(0, &self.bg_synth, &[]);
+            // One thread per voice: MAX_VOICES / 64 workgroups (shader is
+            // @workgroup_size(64)); gid.x spans 0..MAX_VOICES.
+            pass.dispatch_workgroups((MAX_VOICES / 64) as u32, 1, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("fx-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.fx_pipeline);
+            pass.set_bind_group(0, &self.bg_fx, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(
+            &self.stereo_out_buf,
+            0,
+            &self.readback_buf,
+            0,
+            STEREO_OUT_BYTES,
+        );
+        encoder.copy_buffer_to_buffer(
+            &self.voices_buf,
+            0,
+            &self.readback_buf,
+            STEREO_OUT_BYTES,
+            VOICE_STATE_BYTES,
+        );
+        let cmd_buf = encoder.finish();
+        let t_encode = t0.elapsed();
+        self.queue.submit(std::iter::once(cmd_buf));
+        let t_submit = t0.elapsed();
+
+        // Blocking readback on the render thread (GPU-3: never in the RT callback).
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.readback_buf
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r.is_ok());
+            });
+        self.device.poll(wgpu::Maintain::Wait);
+        let mapped = rx
+            .recv_timeout(Duration::from_millis(200))
+            .unwrap_or(false);
+        if !mapped {
+            bail!("GPU readback mapping failed or timed out");
+        }
+        let t_poll = t0.elapsed();
+
+        {
+            // BufferView guard must be dropped before unmap() — its Drop
+            // removes the mapped sub-range from the buffer's map context.
+            let view = self.readback_buf.slice(..).get_mapped_range();
+            out_stereo.copy_from_slice(bytemuck::cast_slice::<u8, f32>(
+                &view[..STEREO_OUT_BYTES as usize],
+            ));
+            voices.copy_from_slice(bytemuck::cast_slice::<u8, VoiceState>(
+                &view[STEREO_OUT_BYTES as usize..],
+            ));
+        }
+        self.readback_buf.unmap();
+
+        self.last_gpu_us = t0.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+        let us = |d: Duration| d.as_micros().min(u128::from(u32::MAX)) as u32;
+        self.last_phases = RenderPhases {
+            write_us: us(t_write),
+            encode_us: us(t_encode - t_write),
+            submit_us: us(t_submit - t_encode),
+            poll_us: us(t_poll - t_submit),
+            read_us: us(t0.elapsed() - t_poll),
+        };
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use phys_shared::gpu_types::InstrumentKind;
+    use phys_shared::ir_gen::generate_ir;
+
+    /// Compiles both WGSL shaders on a real device and renders an audible piano
+    /// block. Skips gracefully when no GPU adapter exists (CI containers).
+    #[tokio::test]
+    async fn gpu_engine_renders_audible_piano_block() {
+        let mut engine = match GpuSynthEngine::new().await {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("GPU unavailable in test environment, skipping: {e}");
+                return;
+            }
+        };
+        engine.upload_ir(&generate_ir(InstrumentKind::Piano));
+
+        let mut voices = [VoiceState::default(); MAX_VOICES];
+        voices[0] = VoiceState {
+            freq_hz: 440.0,
+            velocity: 0.9,
+            gate: 1,
+            active: 1,
+            exciter_samples: 300,
+            energy: 1.0,
+            instrument: InstrumentKind::Piano as u32,
+            ..Default::default()
+        };
+        let globals = GlobalUniforms {
+            instrument: InstrumentKind::Piano as u32,
+            ..Default::default()
+        };
+        let params = InstrumentParams::default();
+
+        let mut out = [0.0f32; BLOCK_SIZE * 2];
+        let mut total_us: u64 = 0;
+        let mut ph = RenderPhases::default();
+        for _ in 0..100 {
+            engine
+                .render_block(&globals, &params, &mut voices, &mut out)
+                .expect("render_block failed");
+            total_us += u64::from(engine.last_gpu_us);
+            ph.write_us += engine.last_phases.write_us;
+            ph.encode_us += engine.last_phases.encode_us;
+            ph.submit_us += engine.last_phases.submit_us;
+            ph.poll_us += engine.last_phases.poll_us;
+            ph.read_us += engine.last_phases.read_us;
+        }
+        eprintln!(
+            "render_block avg over 100 blocks: total {} us | write {} | encode {} | submit {} | poll {} | read {}",
+            total_us / 100,
+            ph.write_us / 100,
+            ph.encode_us / 100,
+            ph.submit_us / 100,
+            ph.poll_us / 100,
+            ph.read_us / 100,
+        );
+
+        assert!(out.iter().all(|x| x.is_finite()), "non-finite samples");
+        assert!(
+            out.iter().any(|x| *x != 0.0),
+            "expected audible output from active piano voice"
+        );
+        assert!(engine.last_gpu_us > 0, "gpu time not measured");
+    }
+
+    /// Isolation probe: which part of the submit→fence-wait cycle is slow?
+    /// Measures (a) poll with nothing pending, (b) empty command buffer,
+    /// (c) synth pass alone, (d) fx pass alone, (e) both + copies.
+    #[allow(non_snake_case)] // N = iteration count (diagnostic probe convention)
+    #[tokio::test]
+    async fn phase_isolation_probe() {
+        let mut engine = match GpuSynthEngine::new().await {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("GPU unavailable in probe environment, skipping: {e}");
+                return;
+            }
+        };
+        engine.upload_ir(&generate_ir(InstrumentKind::Piano));
+        // Seed one active piano voice + realistic globals so passes do real work.
+        let mut seed = [VoiceState::default(); MAX_VOICES];
+        seed[0] = VoiceState {
+            freq_hz: 440.0,
+            velocity: 0.9,
+            gate: 1,
+            active: 1,
+            exciter_samples: 300,
+            energy: 1.0,
+            instrument: InstrumentKind::Piano as u32,
+            ..Default::default()
+        };
+        engine.queue.write_buffer(
+            &engine.voices_buf,
+            0,
+            bytemuck::cast_slice(&seed),
+        );
+        let globals = GlobalUniforms {
+            instrument: InstrumentKind::Piano as u32,
+            block_size: BLOCK_SIZE as u32,
+            sample_rate: 48_000.0,
+            ..Default::default()
+        };
+        engine.queue.write_buffer(
+            &engine.globals_buf,
+            0,
+            bytemuck::cast_slice(std::slice::from_ref(&globals)),
+        );
+        engine.queue.write_buffer(
+            &engine.params_buf,
+            0,
+            bytemuck::cast_slice(std::slice::from_ref(&InstrumentParams::default())),
+        );
+        let N = 50usize;
+
+        // (a) poll with nothing pending
+        let t = Instant::now();
+        for _ in 0..N {
+            engine.device.poll(wgpu::Maintain::Wait);
+        }
+        eprintln!("(a) poll-only idle:            {:.0} us/poll", t.elapsed().as_micros() as f64 / N as f64);
+
+        // (b) empty command buffer submit + poll
+        let t = Instant::now();
+        for _ in 0..N {
+            let enc = engine.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            engine.queue.submit(std::iter::once(enc.finish()));
+            engine.device.poll(wgpu::Maintain::Wait);
+        }
+        eprintln!("(b) empty submit+poll:         {:.0} us/iter", t.elapsed().as_micros() as f64 / N as f64);
+
+        // (c) synth pass alone + poll
+        let t = Instant::now();
+        for _ in 0..N {
+            let mut enc = engine.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+                pass.set_pipeline(&engine.synth_pipeline);
+                pass.set_bind_group(0, &engine.bg_synth, &[]);
+                pass.dispatch_workgroups((MAX_VOICES / 64) as u32, 1, 1);
+            }
+            engine.queue.submit(std::iter::once(enc.finish()));
+            engine.device.poll(wgpu::Maintain::Wait);
+        }
+        eprintln!("(c) synth pass+poll:           {:.0} us/iter", t.elapsed().as_micros() as f64 / N as f64);
+
+        // (d) fx pass alone + poll
+        let t = Instant::now();
+        for _ in 0..N {
+            let mut enc = engine.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+                pass.set_pipeline(&engine.fx_pipeline);
+                pass.set_bind_group(0, &engine.bg_fx, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            engine.queue.submit(std::iter::once(enc.finish()));
+            engine.device.poll(wgpu::Maintain::Wait);
+        }
+        eprintln!("(d) fx pass+poll:              {:.0} us/iter", t.elapsed().as_micros() as f64 / N as f64);
+
+        // (e) both passes + copies + poll (no readback/map)
+        let t = Instant::now();
+        for _ in 0..N {
+            let mut enc = engine.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+                pass.set_pipeline(&engine.synth_pipeline);
+                pass.set_bind_group(0, &engine.bg_synth, &[]);
+                pass.dispatch_workgroups((MAX_VOICES / 64) as u32, 1, 1);
+            }
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+                pass.set_pipeline(&engine.fx_pipeline);
+                pass.set_bind_group(0, &engine.bg_fx, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            enc.copy_buffer_to_buffer(&engine.stereo_out_buf, 0, &engine.readback_buf, 0, STEREO_OUT_BYTES);
+            enc.copy_buffer_to_buffer(&engine.voices_buf, 0, &engine.readback_buf, STEREO_OUT_BYTES, VOICE_STATE_BYTES);
+            engine.queue.submit(std::iter::once(enc.finish()));
+            engine.device.poll(wgpu::Maintain::Wait);
+        }
+        eprintln!("(e) full passes+copies+poll:   {:.0} us/iter", t.elapsed().as_micros() as f64 / N as f64);
+    }
+
+    /// Measures waveguide pitch error via a Goertzel sweep: renders an active
+    /// voice and reports the peak-frequency offset (in cents) of the rendered
+    /// audio relative to the target frequency. Baseline diagnostic only —
+    /// failures are expected data, not test bugs.
+    #[allow(unused_assignments)]
+    fn measure_cents(samples: &[f32], target_hz: f32, sr: f32) -> f32 {
+        let mut best_cents = 0.0f32;
+        let mut best_mag = -1.0f32;
+        for cents_i in -150..=150 {
+            let cents = cents_i as f32;
+            let freq = target_hz * 2f32.powf(cents / 1200.0);
+            let coeff = 2.0 * (2.0 * std::f32::consts::PI * freq / sr).cos();
+            let mut s0 = 0.0f32;
+            let mut s1 = 0.0f32;
+            let mut s2 = 0.0f32;
+            for &x in samples {
+                s0 = x + coeff * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+            let mag = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+            if mag > best_mag {
+                best_mag = mag;
+                best_cents = cents;
+            }
+        }
+        best_cents
+    }
+
+    async fn render_note(
+        engine: &mut GpuSynthEngine,
+        kind: InstrumentKind,
+        freq: f32,
+        params: InstrumentParams,
+    ) -> Vec<f32> {
+        let mut voices = [VoiceState::default(); MAX_VOICES];
+        voices[0] = VoiceState {
+            freq_hz: freq,
+            velocity: 0.9,
+            gate: 1,
+            active: 1,
+            exciter_samples: 300,
+            rng_state: 0x12345678,
+            energy: 1.0,
+            instrument: kind as u32,
+            ..Default::default()
+        };
+        let globals = GlobalUniforms {
+            instrument: kind as u32,
+            ..Default::default()
+        };
+        let mut out = [0.0f32; BLOCK_SIZE * 2];
+        let mut samples = Vec::with_capacity(BLOCK_SIZE * 64);
+        for _ in 0..64 {
+            engine
+                .render_block(&globals, &params, &mut voices, &mut out)
+                .expect("render_block failed");
+            for i in 0..BLOCK_SIZE {
+                samples.push(out[2 * i]);
+            }
+        }
+        samples
+    }
+
+    #[tokio::test]
+    async fn waveguide_pitch_accuracy_cents() {
+        let mut engine = match GpuSynthEngine::new().await {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("GPU unavailable in test environment, skipping: {e}");
+                return;
+            }
+        };
+
+        struct Case<'a> {
+            name: &'a str,
+            kind: InstrumentKind,
+            freq: f32,
+            params: InstrumentParams,
+        }
+
+        // P3: measure DRY voice physics (ir_mix=0, reverb_mix=0). The old
+        // measurement ran through the FX chain (IR + reverb with persistent
+        // engine state) — pitch accuracy is a property of the voice physics,
+        // and the FX path made results depend on render history. Same ±25¢
+        // threshold; cleaner, history-independent signal.
+        let dry = || {
+            let mut p = InstrumentParams::default();
+            p.ir_mix = 0.0;
+            p.reverb_mix = 0.0;
+            p
+        };
+        let mut bowed = dry();
+        bowed.bow_vibrato_depth = 0.0;
+        // Vibrato smears the Goertzel peak (±~20¢) — measure the bare pitch.
+        let mut clar = dry();
+        clar.clarinet_vibrato = 0.0;
+        let mut flut = dry();
+        flut.flute_vibrato = 0.0;
+
+        let cases = [
+            Case { name: "Piano (A4)", kind: InstrumentKind::Piano, freq: 440.0, params: dry() },
+            Case { name: "Piano (A5)", kind: InstrumentKind::Piano, freq: 880.0, params: dry() },
+            Case { name: "Piano (C2)", kind: InstrumentKind::Piano, freq: 65.41, params: dry() },
+            Case { name: "ElectricGuitar", kind: InstrumentKind::ElectricGuitar, freq: 440.0, params: dry() },
+            Case { name: "BowedStrings", kind: InstrumentKind::BowedStrings, freq: 440.0, params: bowed },
+            Case { name: "Brass", kind: InstrumentKind::Brass, freq: 440.0, params: dry() },
+            // P3 regression guard: the rebuilt lip-valve brass must hold pitch
+            // in the top register (the old mass-spring lip diverged above ~917 Hz
+            // and the DC equilibrium killed the oscillation entirely at any pitch).
+            Case { name: "Brass (C6)", kind: InstrumentKind::Brass, freq: 1046.5, params: dry() },
+            Case { name: "Clarinet", kind: InstrumentKind::Clarinet, freq: 440.0, params: clar },
+            Case { name: "Flute", kind: InstrumentKind::Flute, freq: 440.0, params: flut },
+            Case { name: "Harp", kind: InstrumentKind::Harp, freq: 440.0, params: dry() },
+        ];
+
+        let sr = GlobalUniforms::default().sample_rate;
+        let mut failures: Vec<String> = Vec::new();
+        for case in &cases {
+            engine.upload_ir(&generate_ir(case.kind));
+            let mut samples = render_note(&mut engine, case.kind, case.freq, case.params).await;
+            // Drop exciter transient (first 2048 samples) before measuring.
+            if samples.len() > 2048 {
+                samples.drain(..2048);
+            }
+            let cents = measure_cents(&samples, case.freq, sr);
+            println!("{} {:.1} Hz: {:+.1} cents", case.name, case.freq, cents);
+            if cents.abs() > 25.0 {
+                failures.push(format!("{} out of tolerance: {:+.1} cents", case.name, cents));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("; "));
+    }
+
+    /// Every one of the 12 instruments must render finite AND audible output
+    /// from a single sustained note — catches dead branches, silent
+    /// oscillators (loop gain below 1 never bootstraps), and NaN blowups in
+    /// the physics models. ~0.8 s per instrument covers attack transients and
+    /// still leaves one-shot percussion (timpani/glock/rhodes) ringing.
+    #[tokio::test]
+    async fn all_instruments_render_finite_and_audible() {
+        let mut engine = match GpuSynthEngine::new().await {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("GPU unavailable in test environment, skipping: {e}");
+                return;
+            }
+        };
+        let kinds = [
+            InstrumentKind::Piano,
+            InstrumentKind::ElectricGuitar,
+            InstrumentKind::Organ,
+            InstrumentKind::BowedStrings,
+            InstrumentKind::Brass,
+            InstrumentKind::Mallet,
+            InstrumentKind::Clarinet,
+            InstrumentKind::Flute,
+            InstrumentKind::Timpani,
+            InstrumentKind::Rhodes,
+            InstrumentKind::Glockenspiel,
+            InstrumentKind::Harp,
+        ];
+        for kind in kinds {
+            engine.upload_ir(&generate_ir(kind));
+            let mut voices = [VoiceState::default(); MAX_VOICES];
+            voices[0] = VoiceState {
+                freq_hz: 220.0,
+                velocity: 0.9,
+                gate: 1,
+                active: 1,
+                exciter_samples: 600,
+                rng_state: 0x12345678,
+                energy: 1.0,
+                instrument: kind as u32,
+                ..Default::default()
+            };
+            let globals = GlobalUniforms {
+                instrument: kind as u32,
+                ..Default::default()
+            };
+            let params = InstrumentParams::default();
+            let mut out = [0.0f32; BLOCK_SIZE * 2];
+            let mut peak = 0.0f32;
+            for _ in 0..150 {
+                engine
+                    .render_block(&globals, &params, &mut voices, &mut out)
+                    .expect("render_block failed");
+                for &x in &out {
+                    assert!(x.is_finite(), "non-finite sample rendering {:?}", kind);
+                    peak = peak.max(x.abs());
+                }
+            }
+            assert!(
+                peak > 0.002,
+                "{:?} produced no audible output (peak {:.5})",
+                kind,
+                peak
+            );
+        }
+    }
+
+    /// P8 multi-timbral guard: voices render under their OWN instrument stamp.
+    /// The global uniform must not re-branch ringing voices — a piano + brass
+    /// pair keeps both timbres when the instrument selector moves. Dry params
+    /// make the FX bus instrument-neutral, so the two renders must be identical.
+    #[tokio::test]
+    async fn multi_timbral_voice_stamps_dominate_globals() {
+        let mut engine = match GpuSynthEngine::new().await {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("GPU unavailable in test environment, skipping: {e}");
+                return;
+            }
+        };
+        engine.upload_ir(&generate_ir(InstrumentKind::Piano));
+
+        let mut seed = [VoiceState::default(); MAX_VOICES];
+        seed[0] = VoiceState {
+            freq_hz: 440.0,
+            velocity: 0.9,
+            gate: 1,
+            active: 1,
+            exciter_samples: 300,
+            rng_state: 0x12345678,
+            energy: 1.0,
+            instrument: InstrumentKind::Piano as u32,
+            ..Default::default()
+        };
+        seed[1] = VoiceState {
+            freq_hz: 523.25,
+            velocity: 0.9,
+            gate: 1,
+            active: 1,
+            exciter_samples: 300,
+            rng_state: 0x9E3779B9,
+            energy: 1.0,
+            instrument: InstrumentKind::Brass as u32,
+            ..Default::default()
+        };
+
+        let mut dry = InstrumentParams::default();
+        dry.ir_mix = 0.0;
+        dry.reverb_mix = 0.0;
+
+        let mut out_piano_globals = [0.0f32; BLOCK_SIZE * 2];
+        let mut out_brass_globals = [0.0f32; BLOCK_SIZE * 2];
+        for (g_inst, out) in [
+            (InstrumentKind::Piano as u32, &mut out_piano_globals),
+            (InstrumentKind::Brass as u32, &mut out_brass_globals),
+        ] {
+            let globals = GlobalUniforms {
+                instrument: g_inst,
+                ..Default::default()
+            };
+            let mut voices = seed;
+            for _ in 0..120 {
+                engine
+                    .render_block(&globals, &dry, &mut voices, out)
+                    .expect("render_block failed");
+            }
+        }
+
+        assert!(
+            out_brass_globals.iter().all(|x| x.is_finite()),
+            "multi-timbral pair went non-finite"
+        );
+        let peak: f32 = out_brass_globals.iter().map(|x| x.abs()).fold(0.0, f32::max);
+        assert!(peak > 0.002, "multi-timbral pair produced no audible output ({peak:.5})");
+        for i in 0..out_piano_globals.len() {
+            assert!(
+                (out_piano_globals[i] - out_brass_globals[i]).abs() < 1e-6,
+                "global instrument re-branched ringing voices (sample {i})"
+            );
+        }
+    }
+
+    /// P2: the bowed string must not carry a DC offset into the FX chain.
+    /// Renders a sustained bowed note at steady state and measures the mean
+    /// output (the bow drive has a DC component; if the delay line charges,
+    /// the DC flows into the FDN reverb and eats headroom).
+    #[tokio::test]
+    async fn bowed_dc_level() {
+        let mut engine = match GpuSynthEngine::new().await {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("GPU unavailable in test environment, skipping: {e}");
+                return;
+            }
+        };
+        engine.upload_ir(&generate_ir(InstrumentKind::BowedStrings));
+
+        let mut voices = [VoiceState::default(); MAX_VOICES];
+        voices[0] = VoiceState {
+            freq_hz: 220.0,
+            velocity: 0.9,
+            gate: 1,
+            active: 1,
+            exciter_samples: 300,
+            rng_state: 0x12345678,
+            energy: 1.0,
+            instrument: InstrumentKind::BowedStrings as u32,
+            ..Default::default()
+        };
+        let globals = GlobalUniforms {
+            instrument: InstrumentKind::BowedStrings as u32,
+            ..Default::default()
+        };
+        let mut out = [0.0f32; BLOCK_SIZE * 2];
+        let mut acc = 0.0f64;
+        let mut n = 0u64;
+        // ~2.5s: let the bow attack settle, then measure steady-state DC.
+        for block in 0..150 {
+            engine
+                .render_block(&globals, &InstrumentParams::default(), &mut voices, &mut out)
+                .expect("render_block failed");
+            if block >= 20 {
+                for i in (0..BLOCK_SIZE * 2).step_by(2) {
+                    acc += out[i] as f64;
+                    n += 1;
+                }
+            }
+        }
+        let dc = (acc / n as f64) as f32;
+        println!("bowed steady-state DC: {dc:+.5}");
+        assert!(
+            dc.abs() < 0.005,
+            "bowed string carries DC offset {dc:+.5} (bow drive charging the loop)"
+        );
+    }
+
+    /// Goertzel single-frequency power estimate (squared magnitude at `freq`).
+    fn goertzel_power(samples: &[f32], freq: f32, sr: f32) -> f32 {
+        let w = 2.0 * std::f32::consts::PI * freq / sr;
+        let coeff = 2.0 * w.cos();
+        let mut s1 = 0.0f32;
+        let mut s2 = 0.0f32;
+        for &x in samples {
+            let s0 = x + coeff * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        s1 * s1 + s2 * s2 - coeff * s1 * s2
+    }
+
+    /// Spectral report for one dry-rendered sustained note: fundamental,
+    /// harmonic (2-8), and 2nd-harmonic power in dB over the broadband floor,
+    /// plus the steady-state DC mean.
+    struct SpectralReport {
+        fund_db: f32,
+        harm_db: f32,
+        second_db: f32,
+        dc: f32,
+    }
+
+    async fn spectral_report(
+        engine: &mut GpuSynthEngine,
+        kind: InstrumentKind,
+        freq: f32,
+        params: InstrumentParams,
+        sr: f32,
+    ) -> SpectralReport {
+        let mut samples = render_note(engine, kind, freq, params).await;
+        if samples.len() > 2048 {
+            samples.drain(..2048);
+        }
+        // Noise floor: mean Goertzel power at 40 probes spread over
+        // 400..8000 Hz, excluding +/-45 Hz around any harmonic of f0.
+        let mut floor_acc = 0.0f64;
+        let mut floor_n = 0u32;
+        for i in 0..40u32 {
+            let f = 400.0 + (i as f32) * (7600.0 / 39.0);
+            let near_harmonic = (1..=18).any(|k| (k as f32 * freq - f).abs() < 45.0);
+            if near_harmonic {
+                continue;
+            }
+            floor_acc += goertzel_power(&samples, f, sr) as f64;
+            floor_n += 1;
+        }
+        let floor = (floor_acc / floor_n as f64).max(1e-12);
+        let db = |p: f32| 10.0 * (p as f64 / floor).log10() as f32;
+
+        let p_fund = goertzel_power(&samples, freq, sr);
+        let p_2nd = goertzel_power(&samples, 2.0 * freq, sr);
+        let mut p_harm = 0.0;
+        for k in 2..=8 {
+            let fk = k as f32 * freq;
+            if fk < sr * 0.45 {
+                p_harm += goertzel_power(&samples, fk, sr);
+            }
+        }
+        let dc = samples.iter().sum::<f32>() / samples.len() as f32;
+        SpectralReport {
+            fund_db: db(p_fund),
+            harm_db: db(p_harm),
+            second_db: db(p_2nd),
+            dc,
+        }
+    }
+
+    /// Spectral-purity acceptance test for the self-oscillating wind/bow voices
+    /// (external-review criterion, 2026-12-14): a bowed/brass voice must be a
+    /// self-sustained limit cycle, NOT drive noise filtered by the loop comb.
+    /// Measures DRY renders (ir_mix=0, reverb_mix=0), transient dropped:
+    ///   - fundamental power > 15 dB above the broadband noise floor
+    ///   - brass: 2nd harmonic > 3 dB above the floor — a full harmonic series;
+    ///     the quarter-wave odd-lock topology would bury 2f0 in the floor.
+    #[tokio::test]
+    async fn bowed_brass_spectral_purity() {
+        let mut engine = match GpuSynthEngine::new().await {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("GPU unavailable in test environment, skipping: {e}");
+                return;
+            }
+        };
+        let sr = GlobalUniforms::default().sample_rate;
+        let f0 = 440.0;
+
+        let mut dry = || {
+            let mut p = InstrumentParams::default();
+            p.ir_mix = 0.0;
+            p.reverb_mix = 0.0;
+            p
+        };
+        let mut bowed = dry();
+        bowed.bow_vibrato_depth = 0.0;
+
+        engine.upload_ir(&generate_ir(InstrumentKind::BowedStrings));
+        let rb = spectral_report(&mut engine, InstrumentKind::BowedStrings, f0, bowed, sr).await;
+        println!(
+            "Bowed  A4: fundamental {:+.1} dB over floor | harmonics 2-8 {:+.1} dB | DC {:+.5}",
+            rb.fund_db, rb.harm_db, rb.dc
+        );
+        engine.upload_ir(&generate_ir(InstrumentKind::Brass));
+        let rbr = spectral_report(&mut engine, InstrumentKind::Brass, f0, dry(), sr).await;
+        println!(
+            "Brass  A4: fundamental {:+.1} dB over floor | harmonics 2-8 {:+.1} dB | 2nd harmonic {:+.1} dB | DC {:+.5}",
+            rbr.fund_db, rbr.harm_db, rbr.second_db, rbr.dc
+        );
+
+        assert!(
+            rb.fund_db > 15.0,
+            "bowed voice is noise-dominated: fundamental only {:+.1} dB over floor (want > 15)",
+            rb.fund_db
+        );
+        assert!(
+            rb.dc.abs() < 0.005,
+            "bowed voice carries DC {:+.5} (want < 0.005)",
+            rb.dc
+        );
+        assert!(
+            rbr.fund_db > 15.0,
+            "brass voice is noise-dominated: fundamental only {:+.1} dB over floor (want > 15)",
+            rbr.fund_db
+        );
+        assert!(
+            rbr.dc.abs() < 0.005,
+            "brass voice carries DC {:+.5} (want < 0.005)",
+            rbr.dc
+        );
+        assert!(
+            rbr.second_db > 3.0,
+            "brass lacks even harmonics (quarter-wave odd-lock?): 2nd harmonic {:+.1} dB over floor (want > 3)",
+            rbr.second_db
+        );
+    }
+
+    /// Stress the FDN feedback network at maximum decay + fully-wet mix: the output
+    /// must stay finite and must NOT pin to the tanh rail (near-100% saturation would
+    /// mean the Hadamard feedback loop is running away rather than decaying).
+    #[tokio::test]
+    async fn fdn_reverb_stable_at_max_decay() {
+        let mut engine = match GpuSynthEngine::new().await {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("GPU unavailable in test environment, skipping: {e}");
+                return;
+            }
+        };
+        engine.upload_ir(&generate_ir(InstrumentKind::Piano));
+
+        let mut params = InstrumentParams::default();
+        params.reverb_decay = 0.98; // shader clamps to this ceiling
+        params.reverb_mix = 1.0; // fully wet
+        params.ir_mix = 0.0; // isolate the FDN from the FIR convolver
+
+        let mut voices = [VoiceState::default(); MAX_VOICES];
+        voices[0] = VoiceState {
+            freq_hz: 440.0,
+            velocity: 0.9,
+            gate: 1,
+            active: 1,
+            exciter_samples: 300,
+            rng_state: 0x9E3779B9,
+            energy: 1.0,
+            instrument: InstrumentKind::Piano as u32,
+            ..Default::default()
+        };
+        let globals = GlobalUniforms {
+            instrument: InstrumentKind::Piano as u32,
+            ..Default::default()
+        };
+
+        let mut out = [0.0f32; BLOCK_SIZE * 2];
+        let mut finite = true;
+        let mut saturated = 0usize;
+        let mut total = 0usize;
+        // 256 blocks (~1.4 s) — ample time for the feedback network to build up.
+        for _ in 0..256 {
+            engine
+                .render_block(&globals, &params, &mut voices, &mut out)
+                .expect("render_block failed");
+            for i in 0..BLOCK_SIZE * 2 {
+                let x = out[i];
+                if !x.is_finite() {
+                    finite = false;
+                }
+                if x.abs() > 0.999 {
+                    saturated += 1;
+                }
+                total += 1;
+            }
+        }
+
+        assert!(finite, "FDN output went non-finite — runaway feedback");
+        let sat_frac = saturated as f32 / total as f32;
+        assert!(
+            sat_frac < 0.9,
+            "FDN output pinned at the tanh rail ({:.0}%) — feedback running away",
+            sat_frac * 100.0
+        );
+        println!("FDN max-decay stress: {}/{} samples saturated ({:.1}%)", saturated, total, sat_frac * 100.0);
+    }
+}

@@ -1,0 +1,1117 @@
+// Pass 1: 256-Voice GPU Physical Modeling Compute Shader (12 Real Instruments)
+//   0 = Grand Piano (Waveguide + 2nd-order stiffness dispersion all-pass + hammer + 3-string detune)
+//   1 = Electric Guitar (Extended Karplus-Strong + pluck/pickup comb filters)
+//   2 = Hammond B3 Organ (9 drawbars + 2nd/3rd harmonic percussion + key click + leakage)
+//   3 = Bowed Strings (dual-delay-line Helmholtz: nut/bridge traveling waves + Smith friction table + DC servo)
+//   4 = Brass (full-period bore + compressive lip valve + in-loop bell LP => full harmonic series)
+//   5 = Mallet Percussion (P5: 8-mode COUPLED 2-pole modal bank + vibraphone motor)
+//   6 = Clarinet (single-reed jet valve + closed-open bore => odd-harmonic quarter-wave)
+//   7 = Flute (air-jet saturation + open bore, breathy)
+//   8 = Timpani (membrane modal bank + air boom)
+//   9 = Rhodes EP (tine modal bank + tone-bar ring mod + tremolo)
+//   10 = Glockenspiel (free-free steel bar modes)
+//   11 = Harp (plucked waveguide + fixed soundboard resonances)
+//
+// Dispatch: MAX_VOICES/64 workgroups of 64 threads — one thread per voice,
+// each a serial per-sample physics loop. Inactive voices early-out (cheap).
+//
+// Waveguide fractional delays use a 1st-order Thiran all-pass (FLAT magnitude
+// response — linear interpolation acted as a pitch-dependent lowpass inside
+// the feedback loop) and every waveguide loop subtracts the phase delay of its
+// in-loop filters (all-passes + damper lowpass) from the period, so notes play
+// at the requested pitch instead of flat.
+
+const TWO_PI: f32 = 6.28318530718;
+const DELAY_LEN: u32 = 2048u;
+const DELAY_MASK: u32 = 2047u;
+
+struct GlobalUniforms {
+    instrument: u32,
+    sample_rate: f32,
+    block_size: u32,
+    master_gain: f32,
+    pitch_bend_ratio: f32,
+    mod_wheel: f32,
+    time_sec: f32,
+    sustain_pedal: u32,
+};
+
+struct InstrumentParams {
+    piano_hammer_hardness: f32,
+    piano_string_damping: f32,
+    piano_detune_cents: f32,
+    piano_stiffness: f32,
+
+    guitar_pluck_pos: f32,
+    guitar_pickup_pos: f32,
+    guitar_damping: f32,
+    guitar_drive: f32,
+
+    organ_drawbars_a: vec4<f32>,
+    organ_drawbars_b: vec4<f32>,
+    organ_drawbar_9: f32,
+    organ_percussion: f32,
+    organ_leslie_speed: f32,
+    organ_leslie_mix: f32,
+
+    bow_pressure: f32,
+    bow_velocity: f32,
+    bow_position: f32,
+    bow_vibrato_depth: f32,
+
+    brass_breath: f32,
+    brass_lip_tension: f32,
+    brass_bell_bright: f32,
+    brass_growl: f32,
+
+    mallet_hardness: f32,
+    mallet_decay: f32,
+    mallet_inharmonic: f32,
+    mallet_tremolo: f32,
+
+    clarinet_reed_stiffness: f32,
+    clarinet_breath: f32,
+    clarinet_bore_loss: f32,
+    clarinet_vibrato: f32,
+
+    flute_breath: f32,
+    flute_jet_aim: f32,
+    flute_air_noise: f32,
+    flute_vibrato: f32,
+
+    timpani_hardness: f32,
+    timpani_decay: f32,
+    timpani_inharmonic: f32,
+    timpani_boom: f32,
+
+    rhodes_tone: f32,
+    rhodes_tremolo: f32,
+    rhodes_decay: f32,
+    rhodes_buzz: f32,
+
+    glock_decay: f32,
+    glock_brightness: f32,
+    glock_hardness: f32,
+    glock_damp: f32,
+
+    harp_pluck_pos: f32,
+    harp_string_damp: f32,
+    harp_body_mix: f32,
+    harp_brightness: f32,
+
+    ir_mix: f32,
+    reverb_mix: f32,
+    reverb_decay: f32,
+    reverb_damping: f32,
+};
+
+struct VoiceState {
+    freq_hz: f32,
+    velocity: f32,
+    gate: u32,
+    is_active: u32,
+
+    write_pos: u32,
+    exciter_samples: u32,
+    rng_state: u32,
+    age_samples: u32,
+
+    lp_state: f32,
+    ap_state1: f32,
+    ap_state2: f32,
+    env_level: f32,
+
+    phase_main: f32,
+    phase_sub: f32,
+    phase_sup: f32,
+    energy: f32,
+
+    modal_y1: vec4<f32>,  // P5: 8-mode bank — modes 0-3 y[n-1]
+    modal_y2: vec4<f32>,  // P5: 8-mode bank — modes 0-3 y[n-2]
+    modal_y3: vec4<f32>,  // P5: 8-mode bank — modes 4-7 y[n-1]
+    modal_y4: vec4<f32>,  // P5: 8-mode bank — modes 4-7 y[n-2]
+
+    // Thiran fractional-delay filter states (mirror of Rust VoiceState).
+    // fd_y_prev = the centered-Thiran feedback state (only field still used);
+    // fd_x_prev / fd2_* are legacy padding kept for 16-byte struct alignment.
+    fd_x_prev: f32,
+    fd_y_prev: f32,
+    fd2_x_prev: f32,
+    fd2_y_prev: f32,
+
+    // P8 multi-timbral: instrument this voice was allocated under + tail pad.
+    instrument: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+};
+
+@group(0) @binding(0) var<uniform> globals: GlobalUniforms;
+@group(0) @binding(1) var<uniform> params: InstrumentParams;
+@group(0) @binding(2) var<storage, read_write> voices: array<VoiceState, 256>;
+@group(0) @binding(3) var<storage, read_write> delay_lines: array<f32>; // [256 * 2048]
+@group(0) @binding(4) var<storage, read_write> voice_out: array<f32>;   // [256 * block_size]
+
+// xorshift RNG: state passed by value, returned via struct (naga 23.1's
+// SPIR-V backend panics on ptr<function> writeback across function boundaries).
+struct RandOut { value: f32, state: u32 };
+fn next_rand(x0: u32) -> RandOut {
+    var x = x0;
+    x ^= x << 13u;
+    x ^= x >> 17u;
+    x ^= x << 5u;
+    var r: RandOut;
+    r.value = (f32(x & 0xFFFFu) / 32768.0) - 1.0;
+    r.state = x;
+    return r;
+}
+
+// Linear-interpolated delay tap. The mix of two adjacent taps is a
+// pitch-dependent lowpass (|H(pi)| = |1 - 2*frac|), so prefer this for
+// output-only reads — BUT the guitar pluck tap DOES feed the loop, so the
+// age guard below is mandatory there: without it, a stolen / re-triggered
+// voice (note_on resets write_pos without clearing the slice) would inject
+// the previous voice's stale waveform into its feedback loop.
+fn read_delay_linear(base: u32, write_pos: u32, age: u32, delay_samples: f32) -> f32 {
+    let d_int = u32(floor(delay_samples));
+    let frac = delay_samples - f32(d_int);
+    let x0 = select(0.0, delay_lines[base + ((write_pos - d_int) & DELAY_MASK)], age > d_int);
+    let x1 = select(0.0, delay_lines[base + ((write_pos - d_int - 1u) & DELAY_MASK)], age > (d_int + 1u));
+    return mix(x0, x1, frac);
+}
+
+// Centered 1st-order Thiran fractional delay for feedback-loop reads (Laakso /
+// Välimäki, "Splitting the Unit Delay", IEEE SPM 1996). FLAT magnitude response
+// at any pitch; the integer part is split at HALF a sample so the fractional
+// part Delta lives in [0.5, 1.5) and the all-pass coefficient
+// eta = (1-Delta)/(1+Delta) stays in (-0.2, +1/3] — the pole NEVER approaches
+// the unit circle. (The old [0,1) split drove c -> -1 as frac -> 0, parking the
+// pole at z = -1 (Nyquist): clicks whenever pitch bend / vibrato crossed an
+// integer delay.) Total delay = d_int + Delta = delay_samples exactly at DC, so
+// the pitch compensation elsewhere is unchanged.
+// The age guard zeroes any read older than this note's own writes: note_on
+// resets write_pos WITHOUT clearing delay_lines (a separate GPU buffer), so a
+// stolen or re-triggered voice would otherwise feed stale waveform garbage into
+// its loop. Reads with age <= the tap distance are silence; the loop bootstraps
+// from its own fresh exciter once enough samples have been written.
+struct ThiranOut { value: f32, y_prev: f32 };
+// `mask` generalizes the ring wrap so a voice can run SUB-LINES inside its
+// 2048-float slice (e.g. the dual-delay-line bowed string uses two 1024-sample
+// lines: mask 1023u at offsets dl_base and dl_base + 1024u). 2^32 is a multiple
+// of 1024 and 2048, so the u32 underflow of (write_pos - d_int) still lands on
+// the correct ring slot after `& mask`.
+fn read_delay_thiran_masked(base: u32, write_pos: u32, age: u32, delay_samples: f32, y_prev0: f32, mask: u32) -> ThiranOut {
+    let d_clamped = max(delay_samples, 1.5);
+    let d_int = u32(floor(d_clamped - 0.5));   // >= 1
+    let delta = d_clamped - f32(d_int);        // [0.5, 1.5)
+    let eta = (1.0 - delta) / (1.0 + delta);   // (-0.2, +0.333]
+    let x0 = select(0.0, delay_lines[base + ((write_pos - d_int) & mask)], age > d_int);
+    let x1 = select(0.0, delay_lines[base + ((write_pos - d_int - 1u) & mask)], age > (d_int + 1u));
+    // y[n] = eta*(x[n] - y[n-1]) + x[n-1]  <->  H(z) = (eta + z^-1)/(1 + eta z^-1)
+    let y = eta * (x0 - y_prev0) + x1;
+    var r: ThiranOut;
+    r.value = y;
+    r.y_prev = y;
+    return r;
+}
+fn read_delay_thiran(base: u32, write_pos: u32, age: u32, delay_samples: f32, y_prev0: f32) -> ThiranOut {
+    return read_delay_thiran_masked(base, write_pos, age, delay_samples, y_prev0, DELAY_MASK);
+}
+
+// Phase delay (in samples) at angular frequency w for pitch compensation.
+// 1st-order all-pass H(z) = (-k + z^-1)/(1 - k z^-1):
+//   tau(w) = 1 + 2*atan2(k sin w, 1 - k cos w)/w   (-> (1+k)/(1-k) at DC)
+fn ap_phase_delay(k: f32, w: f32) -> f32 {
+    let w_safe = max(w, 1e-5);
+    return 1.0 + 2.0 * atan2(k * sin(w_safe), 1.0 - k * cos(w_safe)) / w_safe;
+}
+// 1-pole lowpass H(z) = (1-a)/(1 - a z^-1):
+//   tau(w) = atan2(a sin w, 1 - a cos w)/w          (-> a/(1-a) at DC)
+fn lp_phase_delay(a: f32, w: f32) -> f32 {
+    let w_safe = max(w, 1e-5);
+    return atan2(a * sin(w_safe), 1.0 - a * cos(w_safe)) / w_safe;
+}
+
+// 1st-order all-pass filter for string stiffness dispersion (stretches upper
+// partials sharp). State in/out by value via struct (see RandOut note above).
+struct AllPassOut { value: f32, state: f32 };
+fn allpass_1(x: f32, coeff: f32, state0: f32) -> AllPassOut {
+    let y = -coeff * x + state0;
+    var r: AllPassOut;
+    r.value = y;
+    r.state = x + coeff * y;
+    return r;
+}
+
+// Smith-style bow friction reflection curve (evaluator rebuild, 2026-12-14):
+//   R(dv) = clamp((|dv*slope| + 0.75)^-4, 0.01, 0.98)
+// Steep stick-slip kink near dv = 0 (R pinned at the 0.98 stick rail), gentle
+// power-law slip decay. The drive term g(dv) = dv*R(dv) has a NEGATIVE-slope
+// region at moderate slip velocity — the negative-resistance region that feeds
+// the Helmholtz limit cycle. (The P2 two-segment table had pointwise slope
+// 0.05 at dv->0: too contractive to self-start cleanly — measured steady state
+// was rosin noise resonating in the loop comb, fundamental only +8.2 dB over
+// the broadband floor; see bowed_brass_spectral_purity.)
+fn bow_table_smith(dv: f32, slope: f32) -> f32 {
+    let x = abs(dv * slope) + 0.75;
+    return clamp(pow(x, -4.0), 0.01, 0.98);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let v_idx = gid.x;
+    if (v_idx >= 256u) { return; }
+
+    var v = voices[v_idx];
+    let block = globals.block_size;
+    let out_base = v_idx * block;
+    let dl_base = v_idx * DELAY_LEN;
+
+    if (v.is_active == 0u) {
+        for (var i = 0u; i < block; i++) {
+            voice_out[out_base + i] = 0.0;
+        }
+        return;
+    }
+
+    let sr = globals.sample_rate;
+    let inv_sr = 1.0 / sr;
+    let base_freq = max(25.0, v.freq_hz * globals.pitch_bend_ratio);
+
+    for (var i = 0u; i < block; i++) {
+        var sample = 0.0;
+        v.age_samples += 1u;
+
+        if (v.instrument == 0u) {
+            // ==================== 0: GRAND PIANO (Stiffness Dispersion + Unison) ====================
+            let period_target = clamp(sr / base_freq, 4.0, f32(DELAY_LEN - 4u));
+            let w_fund = TWO_PI * base_freq * inv_sr;
+            let disp_c = clamp(params.piano_stiffness * 0.65, 0.0, 0.55);
+            let lp_alpha = clamp(0.12 + params.piano_string_damping * 0.50, 0.05, 0.82);
+            // Pitch compensation: subtract the phase delay (samples) of the
+            // in-loop filters — 2x dispersion all-pass + damper lowpass — at the
+            // fundamental. The fractional delay itself is neutral (Thiran delay
+            // equals its own frac), so only these need subtracting.
+            let tau_comp = 2.0 * ap_phase_delay(disp_c, w_fund) + lp_phase_delay(lp_alpha, w_fund);
+            let period = max(4.0, period_target - tau_comp);
+
+            if (v.exciter_samples > 0u) {
+                v.exciter_samples -= 1u;
+            }
+            // P4 velocity hammer (Weinreich): the hammer contact pulse width
+            // scales inversely with strike velocity — a hard blow is a SHORT
+            // broadband kick (bright spectrum, fast rebound); a soft blow is a
+            // LONG gentle push (mellow spectrum). Contact time is pitch-
+            // independent (milliseconds), so the pulse is age-gated, not
+            // period-gated. The sin^2 envelope ramps to zero at both ends —
+            // the old raw-sine exciter cut abruptly at exciter_samples == 0
+            // and clicked.
+            var exciter = 0.0;
+            let pulse_w = mix(300.0, 64.0, v.velocity);
+            let t_p = f32(v.age_samples) / pulse_w;
+            if (t_p < 1.0) {
+                let rnd = next_rand(v.rng_state);
+                v.rng_state = rnd.state;
+                let s = sin(TWO_PI * 0.5 * t_p);
+                let env = s * s;
+                let tone = sin(TWO_PI * v.phase_main);
+                let bright = 0.40 + 0.60 * params.piano_hammer_hardness;
+                exciter = (tone * (1.0 - bright * 0.6) + rnd.value * bright) * env * v.velocity * 0.60;
+            }
+
+            let rd = read_delay_thiran(dl_base, v.write_pos, v.age_samples, period, v.fd_y_prev);
+            v.fd_y_prev = rd.y_prev;
+            let delayed = rd.value;
+            // Cascaded 2-stage all-pass dispersion for steel wire inharmonicity
+            let ap1 = allpass_1(delayed, disp_c, v.ap_state1);
+            v.ap_state1 = ap1.state;
+            let ap2 = allpass_1(ap1.value, disp_c, v.ap_state2);
+            v.ap_state2 = ap2.state;
+            let disp2 = ap2.value;
+
+            // P4: Weinreich hammer-string coupling. While the hammer is still
+            // in contact with the string after the strike, its inertia loads
+            // the string and damps the slow (low-partial) motion. Contact
+            // lasts longest for soft strikes (the hammer follows the string)
+            // -> mellower decay; hard strikes rebound quickly -> brighter.
+            // The extra loop loss is subtle so sustain is preserved.
+            let contact_w = mix(2400.0, 400.0, v.velocity);
+            let contact_env = clamp(1.0 - f32(v.age_samples) / contact_w, 0.0, 1.0);
+            let weinreich = 1.0 - 0.0006 * (1.0 - v.velocity * 0.8) * contact_env;
+            let decay = select(0.955, (0.9990 - params.piano_string_damping * 0.0035) * weinreich, v.gate == 1u);
+            v.lp_state = mix(disp2, v.lp_state, lp_alpha);
+            let next_val = (v.lp_state * decay) + exciter;
+
+            delay_lines[dl_base + v.write_pos] = next_val;
+            v.write_pos = (v.write_pos + 1u) & DELAY_MASK;
+
+            // 3-string unison chorus beating (main waveguide + 2 detuned phase-coupled partials)
+            let det_up = pow(2.0, params.piano_detune_cents / 1200.0);
+            let det_dn = pow(2.0, -params.piano_detune_cents / 1200.0);
+            v.phase_main = fract(v.phase_main + base_freq * inv_sr);
+            v.phase_sub = fract(v.phase_sub + base_freq * det_dn * inv_sr);
+            v.phase_sup = fract(v.phase_sup + base_freq * det_up * inv_sr);
+            let unison_glow = (sin(TWO_PI * v.phase_sub) + sin(TWO_PI * v.phase_sup)) * v.energy * 0.16;
+
+            sample = next_val + unison_glow;
+            v.energy = mix(v.energy, abs(next_val), 0.004);
+            if (v.gate == 0u && v.energy < 0.0003 && v.exciter_samples == 0u) {
+                v.is_active = 0u;
+            }
+
+        } else if (v.instrument == 1u) {
+            // ==================== 1: ELECTRIC GUITAR (Extended Karplus-Strong) ====================
+            let period_target = clamp(sr / base_freq, 4.0, f32(DELAY_LEN - 4u));
+            let w_fund = TWO_PI * base_freq * inv_sr;
+            let lp_alpha = clamp(0.08 + params.guitar_damping * 0.55, 0.05, 0.85);
+            // Pitch compensation: damper lowpass phase delay only (no dispersion
+            // all-passes in this loop).
+            let tau_comp = lp_phase_delay(lp_alpha, w_fund);
+            let period = max(4.0, period_target - tau_comp);
+
+            var exciter = 0.0;
+            if (v.exciter_samples > 0u) {
+                let rnd = next_rand(v.rng_state);
+                v.rng_state = rnd.state;
+                exciter = rnd.value * v.velocity * 0.70;
+                v.exciter_samples -= 1u;
+            }
+
+            let rd = read_delay_thiran(dl_base, v.write_pos, v.age_samples, period, v.fd_y_prev);
+            v.fd_y_prev = rd.y_prev;
+            let delayed = rd.value;
+            let pluck_tap = read_delay_linear(dl_base, v.write_pos, v.age_samples, max(1.0, period * params.guitar_pluck_pos));
+            let pickup_tap = read_delay_linear(dl_base, v.write_pos, v.age_samples, max(1.0, period * params.guitar_pickup_pos));
+
+            let decay = select(0.970, 0.9985 - params.guitar_damping * 0.0055, v.gate == 1u);
+            v.lp_state = mix(delayed, v.lp_state, lp_alpha);
+            let next_val = (v.lp_state * decay) + (exciter - pluck_tap * 0.30 * f32(v.exciter_samples > 0u));
+
+            delay_lines[dl_base + v.write_pos] = next_val;
+            v.write_pos = (v.write_pos + 1u) & DELAY_MASK;
+
+            sample = next_val - pickup_tap * 0.60;
+
+            // P8 per-voice guitar preamp: the asymmetric tube-amp stage moved
+            // from the post-mix FX bus INTO the voice, so every guitar voice is
+            // preamped individually (multi-timbral correct; the FX bus stays
+            // instrument-neutral). Same transfer as the old bus stage: zero at
+            // zero input (no DC bias into the FDN), even-harmonic warmth from
+            // the u^2 term, /sqrt(drive) level preservation.
+            let drive = 1.0 + params.guitar_drive * 16.0;
+            let u = sample * drive;
+            sample = tanh(u + 0.15 * (u * u) / (1.0 + abs(u))) / sqrt(drive);
+
+            v.energy = mix(v.energy, abs(sample), 0.008);
+            if (v.gate == 0u && v.energy < 0.0004 && v.exciter_samples == 0u) {
+                v.is_active = 0u;
+            }
+
+        } else if (v.instrument == 2u) {
+            // ==================== 2: HAMMOND B3 ORGAN (9 Drawbars + Percussion + Leakage) ====================
+            let gate_level = f32(v.gate);
+            let rate = select(0.018, 0.12, v.gate == 1u);
+            v.env_level = mix(v.env_level, gate_level, rate);
+
+            v.phase_main = fract(v.phase_main + base_freq * inv_sr);
+            let p = v.phase_main * TWO_PI;
+
+            var sum = 0.0;
+            sum += sin(p * 0.5) * params.organ_drawbars_a.x;
+            sum += sin(p * 1.5) * params.organ_drawbars_a.y;
+            sum += sin(p * 1.0) * params.organ_drawbars_a.z;
+            sum += sin(p * 2.0) * params.organ_drawbars_a.w;
+            sum += sin(p * 3.0) * params.organ_drawbars_b.x;
+            sum += sin(p * 4.0) * params.organ_drawbars_b.y;
+            sum += sin(p * 5.0) * params.organ_drawbars_b.z;
+            sum += sin(p * 6.0) * params.organ_drawbars_b.w;
+            sum += sin(p * 8.0) * params.organ_drawbar_9;
+
+            // P7 Hammond foldback: the 16' tab engages the preamp foldback
+            // network, which rolls off the sub region (~40 Hz 1-pole HP) so
+            // stacked lows can't boom or overload the preamp. Depth tracks the
+            // 16' drawbar level; with the tab out the busbar is transparent.
+            // States: ap_state2 = x[n-1], lp_state = y[n-1] (unused elsewhere
+            // in this branch).
+            let fb_a = 0.9948; // ~40 Hz corner @ 48 kHz
+            let fb_hp = sum - v.ap_state2 + fb_a * v.lp_state;
+            v.ap_state2 = sum;
+            v.lp_state = fb_hp;
+            let fb_depth = clamp(params.organ_drawbars_a.x, 0.0, 1.0);
+            let busbar = mix(sum, fb_hp, fb_depth);
+
+            // Hammond 2nd & 3rd harmonic fast-decay percussion
+            let perc_env = exp(-f32(v.age_samples) * 0.00025);
+            let perc = (sin(p * 2.0) * 0.6 + sin(p * 3.0) * 0.4) * perc_env * params.organ_percussion;
+
+            // Subtle tonewheel crosstalk/leakage + key contact click
+            let leakage = sin(p * 7.0 + 0.4) * 0.015;
+            var click = 0.0;
+            if (v.age_samples < 96u) {
+                let rnd = next_rand(v.rng_state);
+                v.rng_state = rnd.state;
+                click = rnd.value * 0.18 * (1.0 - f32(v.age_samples) / 96.0);
+            }
+
+            sample = ((busbar * 0.20) + perc * 0.25 + leakage + click) * v.env_level;
+            if (v.gate == 0u && v.env_level < 0.001) {
+                v.is_active = 0u;
+            }
+
+        } else if (v.instrument == 3u) {
+            // ==================== 3: BOWED STRINGS (Dual-Delay-Line Helmholtz Waveguide) ====================
+            // Evaluator rebuild (2026-12-14 review). The P2 serial model failed
+            // the spectral-purity acceptance test (bowed_brass_spectral_purity:
+            // fundamental +8.2 dB over floor, want > 15): the bow map's small-
+            // signal slope at dv->0 was 0.05 (no negative-resistance region
+            // around the operating point), so the voice ran as continuous rosin
+            // noise resonating in the loop comb instead of a self-sustained
+            // Helmholtz limit cycle — and the differentiator output boosted the
+            // hiss over the weak fundamental.
+            //
+            // New model: TWO 1024-sample traveling-wave lines (bridge-side at
+            // dl_base, nut-side at dl_base + 1024, sub-mask 1023), each
+            // reflecting with -1 inversion at the end it travels toward; the bow
+            // is the scattering junction between them (v_str = sum of both
+            // returning waves). Loop delay = d_bridge + d_nut = full period; the
+            // two inversions cancel, so the loop phase closes at f0 (the bow
+            // point of a real string sees the sum of both returning waves once
+            // per period). Smith friction table (negative-slope slip region =
+            // negative resistance) + tanh scatter bounds shape the limit cycle.
+            // Pitch floor: 1024-sample lines -> ~47 Hz minimum (cello C2 = 65.4 Hz
+            // fits at period ~734 samples; anything lower clamps sharp).
+            let vib_depth = clamp(params.bow_vibrato_depth + globals.mod_wheel * 0.5, 0.0, 1.0);
+            // Per-voice INTEGRATED vibrato phase (P1 pattern — continuous across
+            // blocks, immune to wall-clock jitter and f32 large-time precision).
+            v.phase_main = fract(v.phase_main + 5.6 * inv_sr);
+            let vib = 1.0 + sin(TWO_PI * v.phase_main) * 0.010 * vib_depth * smoothstep(0.0, 12000.0, f32(v.age_samples));
+            let freq_b = max(50.0, base_freq * vib);
+            let w_b = TWO_PI * freq_b * inv_sr;
+            // The bridge-line 1-pole (pole 0.28) is IN the loop: subtract its
+            // phase delay so the loop closes at the requested pitch.
+            let lp_a = 0.28;
+            let tau_comp = lp_phase_delay(lp_a, w_b);
+            let period_total = clamp(sr / freq_b - tau_comp, 12.0, 1018.0);
+
+            // Smooth bow attack & release
+            let env_target = f32(v.gate) * v.velocity;
+            let env_rate = select(0.0012, 0.0006, v.gate == 1u);
+            v.env_level = mix(v.env_level, env_target, env_rate);
+
+            // Segment split at the bow position, kept EXACT (d_bridge + d_nut =
+            // period_total — the clamp below can move the boundary, the sum may
+            // not drift or the pitch shifts with bow_position).
+            let beta = clamp(params.bow_position, 0.06, 0.25);
+            let d_bridge = clamp(period_total * beta, 2.0, period_total - 2.0);
+            let d_nut = period_total - d_bridge;
+
+            // Read both traveling waves (centered Thiran on the 1024-sample
+            // sub-lines; age-guarded — a retriggered voice reads only its own
+            // fresh writes until the lines fill).
+            let rd_br = read_delay_thiran_masked(dl_base,         v.write_pos, v.age_samples, d_bridge, v.fd_y_prev,  1023u);
+            let rd_nt = read_delay_thiran_masked(dl_base + 1024u, v.write_pos, v.age_samples, d_nut,    v.fd2_y_prev, 1023u);
+            v.fd_y_prev  = rd_br.y_prev;
+            v.fd2_y_prev = rd_nt.y_prev;
+
+            // Nut and bridge BOTH invert the returning velocity (-1 reflection);
+            // the bridge line also low-passes (surface filtering -> warmth).
+            v.lp_state = mix(rd_br.value * 0.994, v.lp_state, lp_a);
+            let v_br_in = -v.lp_state;
+            let v_nt_in = -rd_nt.value * 0.997;
+
+            // Startup kick ONLY during the first 512 samples: the Smith table's
+            // slip-region negative resistance must bootstrap the limit cycle —
+            // a CONTINUOUS rosin floor is exactly what made the P2 model
+            // noise-dominated.
+            let rnd = next_rand(v.rng_state);
+            v.rng_state = rnd.state;
+            let rosin = select(0.0, rnd.value * 0.002 * v.env_level, v.age_samples < 512u);
+
+            // Velocity scattering at the bow junction
+            let v_str = v_br_in + v_nt_in;
+            let bow_vel = (0.12 + 0.32 * params.bow_velocity) * v.env_level;
+            let dv = bow_vel - v_str;
+            let slope = 2.0 + params.bow_pressure * 5.0;
+            let new_vel = dv * bow_table_smith(dv, slope);
+
+            // Scatter into the OPPOSITE lines (soft tanh bounds — no hard-clip
+            // aliasing). DC servo (1-pole HP, pole 0.998 ~ 38 Hz) on the
+            // bridge-bound wave: the bow drive carries a DC component
+            // (bow_vel) and the nut line's 0.997 loss bleeds DC only slowly, so
+            // the servo forces the written-wave mean to zero — no DC into the
+            // FDN (bowed_dc_level). States: ap_state1 = x[n-1], ap_state2 = y[n-1].
+            let to_nut    = tanh(v_br_in + new_vel + rosin);
+            let to_bridge = tanh(v_nt_in + new_vel);
+            let hp_br = to_bridge - v.ap_state1 + 0.998 * v.ap_state2;
+            v.ap_state1 = to_bridge;
+            v.ap_state2 = hp_br;
+
+            delay_lines[dl_base          + (v.write_pos & 1023u)] = hp_br;
+            delay_lines[dl_base + 1024u + (v.write_pos & 1023u)] = to_nut;
+            v.write_pos = (v.write_pos + 1u) & 1023u;
+
+            // Warm bridge-velocity output: the in-loop LP state. NO
+            // differentiator (the P2 output HP boosted rosin hiss ~15 dB over
+            // the weak fundamental).
+            sample = v.lp_state * 0.85;
+
+            v.energy = mix(v.energy, abs(sample), 0.005);
+            if (v.gate == 0u && v.env_level < 0.001 && v.energy < 0.0004) {
+                v.is_active = 0u;
+            }
+
+        } else if (v.instrument == 4u) {
+            // ==================== 4: BRASS (Full-Period Bore + Biased Lip Valve) ====================
+            // Evaluator rebuild (2026-12-14 review). Goals: FULL harmonic
+            // series (P3's quarter-wave loop locked odd multiples — measured
+            // 2nd harmonic only +3.9 dB over the floor), in-loop HF damping
+            // (P3's bell LP was OUTPUT-only, so hard-clipped HF circulated
+            // the loop and aliased), and no hard-clamp aliasing.
+            //
+            // PHASE ARCHITECTURE — full-period NON-INVERTING bore: the delay
+            // phase is a multiple of 360° at every n*f0, so the loop closes
+            // at the fundamental AND at all harmonics (1, 2, 3, 4, ...). The
+            // evaluator's 2-pole lip-resonator variant was implemented and
+            // MEASURED first: a frequency-selective element in the phase path
+            // can only close the loop at ONE frequency — its phase sweep
+            // detunes every harmonic (pitch swept out of the +/-150¢ window).
+            //
+            // STABILITY — three MEASURED failure modes shaped the final design:
+            //  1) P3 quarter-wave: odd-harmonic lock, no even series.
+            //  2) Evaluator 2-pole lip resonator: pitch swept out of window.
+            //  3) ZERO-BIAS odd-symmetric valve (the "obvious" fix for DC):
+            //     fell to a SELF-EXCITED subharmonic capture above ~300 Hz —
+            //     the note bloomed at f0, then a ~0.35*f0 parasitic mode
+            //     took over and the voice died. Proven robust against valve
+            //     curve (compressive/linear), tanh bound vs none, seed type
+            //     (noise/pure-sine), loop gain (1.1-1.4), and delay type
+            //     (Thiran/linear) — so it is TOPOLOGY, not coefficients.
+            // FIX: the FLUTE-PROVEN topology — the only full-period
+            // self-oscillating voice measured stable across the register:
+            // embouchure BIAS offsets the valve operating point, a weak
+            // in-loop LP (pole 0.16) + hard clamp limit, an in-loop DC
+            // blocker (pole 0.9995) strips the bias, and CONTINUOUS breath
+            // noise bootstraps and sustains the resonance. The bias makes
+            // the valve transfer ASYMMETRIC, which injects the EVEN
+            // harmonics real brass radiates — no output-side shaper needed.
+            let env_target = f32(v.gate) * v.velocity * (0.45 + 0.55 * params.brass_breath);
+            let env_rate = select(0.0025, 0.0012, v.gate == 1u);
+            v.env_level = mix(v.env_level, env_target, env_rate);
+
+            let w_f0 = TWO_PI * base_freq * inv_sr;
+            // Flute-proven in-loop LP: WEAK pole 0.16 (the flute runs this
+            // exact topology stably). bell_bright trades a little of it for
+            // radiation level; HF circulating in the loop is bounded by the
+            // clamp + the Thiran flat response keeps harmonics clean.
+            let bore_lp_a = clamp(0.20 - params.brass_bell_bright * 0.06, 0.10, 0.26);
+            // Pitch compensation: the in-loop LP adds phase lag at f0 —
+            // subtract its phase delay from the period (same pattern as
+            // every other waveguide voice).
+            let tau_comp = lp_phase_delay(bore_lp_a, w_f0);
+            let period = max(6.0, clamp(sr / base_freq, 6.0, f32(DELAY_LEN - 4u)) - tau_comp);
+
+            let rnd = next_rand(v.rng_state);
+            v.rng_state = rnd.state;
+            // Lip "chiff": short noise burst at attack (clarinet pattern) +
+            // the tongue attack of a real brass entry.
+            var chiff = 0.0;
+            if (v.age_samples <= 256u) {
+                let fade = 1.0 - f32(v.age_samples) / 256.0;
+                chiff = rnd.value * fade * fade * v.velocity * (0.25 + params.brass_lip_tension * 0.25);
+            }
+            // Turbulent breath — CONTINUOUS excitation (flute-proven): the
+            // noise keeps the resonance awake and bootstraps oscillation.
+            let breath = rnd.value * 0.030 * (0.35 + v.env_level)
+                * (0.5 + params.brass_lip_tension * 0.5);
+
+            // Flutter/growl: 30 Hz AM on the loop gain. Per-voice
+            // INTEGRATED phase (P1 pattern — immune to wall-clock jitter).
+            v.phase_main = fract(v.phase_main + 30.0 * inv_sr);
+            let growl = 1.0 + sin(TWO_PI * v.phase_main) * 0.15 * (params.brass_growl + globals.mod_wheel * 0.4);
+
+            // Fixed-tap linear-interpolated read: flat group delay (the
+            // Thiran allpass dispersed the loop delay up to +/-30% between
+            // DC and Nyquist — MEASURED: every note with |eta| > 0.13 fell
+            // to the subharmonic capture of the zero-bias design; the linear
+            // read is dispersion-free) + HF droop |1-2*frac| = genuine
+            // in-loop bore damping of the circulating harmonics. State-free
+            // (fd_y_prev unused here). The age guard inside the helper keeps
+            // stolen voices from reading stale waveform.
+            let delayed = read_delay_linear(dl_base, v.write_pos, v.age_samples, period);
+
+            // Lip valve — flute-proven: mouth-pressure BIAS offsets the
+            // embouchure operating point; the returning bore wave modulates
+            // it NON-INVERTING (net positive loop sign — open-bell
+            // reflection). The compressive curve limits: small-signal slope
+            // 1.5 bootstraps from breath noise, large-signal slope -> 0.55
+            // settles a stable limit cycle. LOOP-GAIN BUDGET at default
+            // playing: fb(0.98) x lip'(1.5) x LP x decay ~= 1.46 at startup,
+            // settling at |u| ~ 0.5 where the average gain crosses 1. The
+            // bias makes the transfer ASYMMETRIC -> even harmonics radiate.
+            let fb = (0.55 + params.brass_lip_tension * 0.45) * (0.3 + v.env_level * 0.9) * growl;
+            let bias = v.env_level * (0.22 + params.brass_lip_tension * 0.10);
+            let u = delayed * fb + bias + chiff * 0.5;
+            let lip = u * (1.5 - 0.95 * (u * u) / (1.0 + u * u));
+
+            let decay = select(0.9930, 0.9985, v.gate == 1u);
+            v.lp_state = mix(lip, v.lp_state, bore_lp_a);
+            // Hard clamp limiter (flute-proven).
+            var next_val = clamp(v.lp_state * decay + breath, -1.5, 1.5);
+
+            // DC blocker (flute-proven structure, pole 0.995 ~ 38 Hz): the
+            // bias DC must not circulate or rail the loop. The flute runs
+            // 0.9995, but that slow pole let a ~100 Hz parasitic mode
+            // persist in the late window (MEASURED: 10^3x the note power);
+            // pole 0.995 keeps the register clean across the whole range.
+            // The residual ~0.005 DC wander is stripped by the output
+            // servo below. States: ap_state2 = x[n-1], fd2_y_prev = y[n-1].
+            let hp = next_val - v.ap_state2 + 0.995 * v.fd2_y_prev;
+            v.ap_state2 = next_val;
+            v.fd2_y_prev = hp;
+
+            delay_lines[dl_base + v.write_pos] = hp;
+            v.write_pos = (v.write_pos + 1u) & DELAY_MASK;
+
+            // Radiated bell: the DC-blocked bore wave (full harmonic series,
+            // even included via the biased valve) + a whiff of turbulent
+            // breath (flute-style direct radiation). bell_bright scales the
+            // radiation level.
+            let rad = hp * (0.72 + params.brass_bell_bright * 0.28) + breath * 0.4;
+            // Output DC servo — estimate-subtract 1-pole HP (pole 0.996 =>
+            // corner ~30 Hz), OUTPUT-ONLY so it can never destabilize the
+            // loop. MEASURED: the radiated wave carries a sub-30 Hz wander
+            // (noise-driven amplitude dynamics of the sustaining loop) that
+            // survives EVERY in-loop blocker pole. The servo strips it; the
+            // servo output measures DC-free (mean -0.001) while the loop
+            // itself still wanders. Fundamentals (>= 80 Hz real brass) pass
+            // with <1% attenuation. State: ap_state1 = the DC estimate.
+            let dc_est = mix(rad, v.ap_state1, 0.996);
+            v.ap_state1 = dc_est;
+            let servo_out = rad - dc_est;
+
+            // Cubic pre-emphasis — feedforward linearization of the MASTER
+            // stage. MEASURED root cause of the residual DC: fx_mix ends
+            // every voice with tanh(x * master_gain); its cubic term
+            // -g^3/3 * x^3 RECTIFIES the skewed waveform of the biased valve
+            // (measured pre-tanh third moment E[x^3] = -0.244 at A4) into a
+            // wandering quasi-DC of ~+0.006 — the servo output was already
+            // DC-free (-0.001), yet the post-tanh render carried +0.006.
+            // (The bowed voice is immune: its inverting reflection makes the
+            // steady state odd-symmetric, E[x^3] ~ 0.) FIX: pre-emphasize
+            // with x * (1 + d*x^2), d = g^2/3, so the injected +g*d*x^3
+            // term cancels the master tanh's -g^3/3*x^3 exactly: the
+            // composite response through the master stage is linear in x,
+            // zero-DC for ANY waveform skew, at any amplitude (both terms
+            // scale as the cube of the local envelope). Memoryless and
+            // output-only — cannot destabilize the loop; adds a controlled
+            // odd-harmonic expansion that replaces tanh's compression.
+            let g = globals.master_gain;
+            sample = servo_out * (1.0 + (g * g / 3.0) * servo_out * servo_out);
+
+            v.energy = mix(v.energy, abs(sample), 0.006);
+            if (v.gate == 0u && v.env_level < 0.001 && v.energy < 0.0004) {
+                v.is_active = 0u;
+            }
+
+        } else if (v.instrument == 5u) {
+            // ==================== 5: MALLET PERCUSSION (P5: 8-Mode COUPLED Modal Bank) ====================
+            // Two vec4 banks of 2-pole resonators (modes 0-7). Lower bank morphs
+            // Marimba (1, 4, 10, 18) <-> Vibraphone/Bell (1, 3.98, 9.2, 15.8);
+            // upper bank extends the tuning (27, 36, 46, 56 <-> 23.5, 32.4, 42.6,
+            // 54.1) for the bright upper partials real bars/bells carry.
+            let r1 = 1.0;
+            let r2 = mix(4.0, 3.98, params.mallet_inharmonic);
+            let r3 = mix(10.0, 9.20, params.mallet_inharmonic);
+            let r4 = mix(18.0, 15.8, params.mallet_inharmonic);
+            let r5 = mix(27.0, 23.5, params.mallet_inharmonic);
+            let r6 = mix(36.0, 32.4, params.mallet_inharmonic);
+            let r7 = mix(46.0, 42.6, params.mallet_inharmonic);
+            let r8 = mix(56.0, 54.1, params.mallet_inharmonic);
+            let ratios_a = vec4<f32>(r1, r2, r3, r4);
+            let ratios_b = vec4<f32>(r5, r6, r7, r8);
+
+            // Mallet strike impulse on sample 1..16
+            var strike = 0.0;
+            if (v.age_samples <= 16u) {
+                let rnd = next_rand(v.rng_state);
+                v.rng_state = rnd.state;
+                strike = (sin(f32(v.age_samples) * 0.1963) + rnd.value * params.mallet_hardness * 0.5) * v.velocity * 0.35;
+            }
+
+            // 8 parallel 2-pole resonators: y[n] = b0*x + 2*R*cos(w)*y[n-1] - R^2*y[n-2]
+            let freqs_a = clamp(vec4<f32>(base_freq) * ratios_a, vec4<f32>(20.0), vec4<f32>(sr * 0.45));
+            let freqs_b = clamp(vec4<f32>(base_freq) * ratios_b, vec4<f32>(20.0), vec4<f32>(sr * 0.45));
+            let w_a = freqs_a * (TWO_PI * inv_sr);
+            let w_b = freqs_b * (TWO_PI * inv_sr);
+
+            // Decay radii per mode (upper modes decay faster; damper shortens when gate == 0)
+            let base_r = select(0.9965, 0.9988 + params.mallet_decay * 0.0011, v.gate == 1u);
+            let radii_a = vec4<f32>(base_r, base_r - 0.0012, base_r - 0.0035, base_r - 0.0070);
+            let radii_b = vec4<f32>(base_r - 0.0110, base_r - 0.0160, base_r - 0.0220, base_r - 0.0290);
+            let a1_a = 2.0 * radii_a * cos(w_a);
+            let a2_a = radii_a * radii_a;
+            let a1_b = 2.0 * radii_b * cos(w_b);
+            let a2_b = radii_b * radii_b;
+
+            // Mode excitation gains shaped by mallet hardness — energy falls off
+            // across the partials like a real mallet strike spectrum.
+            let gains_a = vec4<f32>(1.0, 0.45 * params.mallet_hardness, 0.25 * params.mallet_hardness, 0.12 * params.mallet_hardness);
+            let gains_b = vec4<f32>(0.08 * params.mallet_hardness, 0.05 * params.mallet_hardness, 0.03 * params.mallet_hardness, 0.02 * params.mallet_hardness);
+
+            // P5 COUPLING: cascade feedforward — the upper bank follows the
+            // lower bank's motion (energy flows from the strong fundamental
+            // partials into the weak upper ones, like a real coupled bar where
+            // the upper partials are driven by the fundamental's bar motion).
+            // Pure feedforward (upper bank never feeds back down), so the
+            // cascade of stable 2-pole sections stays stable at any coupling.
+            let coupl = 0.02 + 0.025 * params.mallet_hardness;
+            let y0_a = gains_a * strike + a1_a * v.modal_y1 - a2_a * v.modal_y2
+                + coupl * vec4<f32>(0.0, v.modal_y1.x, v.modal_y1.y, v.modal_y1.z);
+            let y0_b = gains_b * strike + a1_b * v.modal_y3 - a2_b * v.modal_y4
+                + coupl * 2.0 * y0_a;
+            v.modal_y2 = v.modal_y1;
+            v.modal_y1 = y0_a;
+            v.modal_y4 = v.modal_y3;
+            v.modal_y3 = y0_b;
+
+            let raw_sum = (y0_a.x + y0_a.y + y0_a.z + y0_a.w
+                         + y0_b.x + y0_b.y + y0_b.z + y0_b.w) * 0.22;
+            // Vibraphone fan motor tremolo — P1 fix: per-voice integrated phase.
+            v.phase_main = fract(v.phase_main + 5.2 * inv_sr);
+            let motor = 1.0 - params.mallet_tremolo * 0.45 * (0.5 + 0.5 * sin(TWO_PI * v.phase_main));
+            sample = raw_sum * motor;
+
+            // P1 fix: peak-follower release. The INSTANTaneous mode sum dips to
+            // ~0 twice per fundamental cycle at every zero crossing; the old check
+            // killed still-audible notes mid-ring (click + truncated tail) whenever
+            // a sample happened to land near one. Re-seed on the strike so soft
+            // notes don't inherit note_on's energy=1.0 warm-up, then track the
+            // decaying peak (v.energy is unused in this branch otherwise).
+            let m_inst = abs(y0_a.x) + abs(y0_a.y) + abs(y0_a.z) + abs(y0_a.w)
+                       + abs(y0_b.x) + abs(y0_b.y) + abs(y0_b.z) + abs(y0_b.w);
+            v.energy = select(max(m_inst, v.energy * 0.99995), m_inst, v.age_samples <= 1u);
+            // Deliberately NOT gated on v.gate (unlike the sustained branches):
+            // mallets are physical one-shots — a struck bar always decays, and
+            // the sustain pedal only raises the ring radius (gate==1 branch).
+            // Gating the kill here would pin spent, silent voices in their
+            // slots forever (voice starvation).
+            if (v.age_samples > 64u && v.energy < 0.0004) {
+                v.is_active = 0u;
+            }
+
+        } else if (v.instrument == 6u) {
+            // ==================== 6: CLARINET (Single Reed + Closed-Open Cylindrical Bore) ====================
+            // A clarinet bore is a cylinder stopped at the reed, open at the
+            // bell: a QUARTER-WAVE resonator. The loop delay is a HALF period
+            // and the open-end reflection INVERTS pressure, so the loop locks
+            // to odd multiples of f0 (1, 3, 5, ...) — the hollow clarinet
+            // spectrum. The reed is a first-order pressure valve (no lip mass
+            // like brass): flow rises as mouth pressure exceeds bore pressure.
+            let vib_depth = clamp(params.clarinet_vibrato + globals.mod_wheel * 0.5, 0.0, 1.0);
+            // P1 pattern: per-voice integrated mouth-vibrato phase.
+            v.phase_main = fract(v.phase_main + 5.2 * inv_sr);
+            let vib = 1.0 + sin(TWO_PI * v.phase_main) * 0.014 * vib_depth * smoothstep(0.0, 15000.0, f32(v.age_samples));
+            let period_target = clamp(sr / (2.0 * base_freq * vib), 4.0, f32(DELAY_LEN - 4u));
+            let w_fund = TWO_PI * base_freq * vib * inv_sr;
+            // Pitch compensation: damper lowpass phase delay at the fundamental
+            // (the half-period delay + inversion put the resonance at f0).
+            let lp_alpha = clamp(0.10 + params.clarinet_bore_loss * 0.40, 0.05, 0.70);
+            let tau_comp = lp_phase_delay(lp_alpha, w_fund);
+            let period = max(4.0, period_target - tau_comp);
+
+            let env_target = f32(v.gate) * v.velocity * params.clarinet_breath;
+            let env_rate = select(0.0030, 0.0018, v.gate == 1u);
+            v.env_level = mix(v.env_level, env_target, env_rate);
+
+            // Reed "chiff": a short noise burst at attack kicks the loop into
+            // oscillation and gives the characteristic tongue attack.
+            var chiff = 0.0;
+            if (v.age_samples <= 256u) {
+                let rnd = next_rand(v.rng_state);
+                v.rng_state = rnd.state;
+                let fade = 1.0 - f32(v.age_samples) / 256.0;
+                chiff = rnd.value * fade * fade * v.velocity * (0.25 + params.clarinet_reed_stiffness * 0.35);
+            }
+            let mouth_p = v.env_level * 1.15 + chiff;
+
+            let rd = read_delay_thiran(dl_base, v.write_pos, v.age_samples, period, v.fd_y_prev);
+            v.fd_y_prev = rd.y_prev;
+            let delayed = rd.value;
+
+            // Reed valve: pressure difference drives flow; conductance (reed
+            // lift) rises with the difference. Clamped for stability. The
+            // mouth subtraction (mouth - delayed) IS the loop's inversion —
+            // the open-end pressure-release reflection — so no extra sign
+            // flip here: net round trip is INVERTING => odd harmonics.
+            let dp = mouth_p - delayed;
+            // Base conductance 0.40 (not 0.25): gives the positive half-cycle
+            // healthy startup gain so the note self-starts WITHOUT leaning on
+            // the chiff kick; the valve stays asymmetric (reed nearly closed on
+            // dp < 0), which is the physically correct clarinet behavior.
+            let reed_open = clamp(0.40 + params.clarinet_reed_stiffness * 1.8 * max(dp, 0.0), 0.0, 1.15);
+            let flow = dp * reed_open;
+
+            // Bore loss per round trip. NOTE: no extra sign flip here — the
+            // mouth subtraction above already inverts the round trip
+            // (next_val ends up proportional to -delayed), which is exactly the
+            // open-end pressure-release behavior that locks the loop to ODD
+            // harmonics of f0.
+            let decay = select(0.9955 - params.clarinet_bore_loss * 0.0035, 0.9988 - params.clarinet_bore_loss * 0.0015, v.gate == 1u);
+            v.lp_state = mix(flow, v.lp_state, lp_alpha);
+            var next_val = clamp(v.lp_state * decay + chiff * 0.30, -1.5, 1.5);
+
+            // DC blocker (1-pole highpass, pole 0.9995 ~ 3.8 Hz): the sustaining
+            // loop has gain > 1, which would also amplify the mouth-pressure DC
+            // bias into a clamp rail. The blocker zeroes any circulating DC while
+            // passing the audio band. States: ap_state2 = x[n-1], fd2_y_prev = y[n-1].
+            let hp = next_val - v.ap_state2 + 0.9995 * v.fd2_y_prev;
+            v.ap_state2 = next_val;
+            v.fd2_y_prev = hp;
+
+            delay_lines[dl_base + v.write_pos] = hp;
+            v.write_pos = (v.write_pos + 1u) & DELAY_MASK;
+
+            // Radiated sound: DC-blocked bell wave + a touch of jet noise.
+            sample = hp * 0.85 + (flow - v.ap_state1) * 0.10;
+            v.ap_state1 = flow;
+            v.energy = mix(v.energy, abs(sample), 0.006);
+            if (v.gate == 0u && v.env_level < 0.001 && v.energy < 0.0004) {
+                v.is_active = 0u;
+            }
+
+        } else if (v.instrument == 7u) {
+            // ==================== 7: FLUTE (Air Jet + Open Bore) ====================
+            // No reed and no lip mass: a thin air jet from the lips is blown
+            // across the embouchure and deflected by bore feedback. A
+            // compressive jet curve (small-signal gain > 1 bootstraps the
+            // oscillation; large-signal gain < 1 settles a limit cycle) + a
+            // low-loss OPEN-OPEN bore gives the flute's full-harmonic, breathy
+            // tone. jet_aim shifts the jet operating point (pure -> bright).
+            let vib_depth = clamp(params.flute_vibrato + globals.mod_wheel * 0.5, 0.0, 1.0);
+            v.phase_main = fract(v.phase_main + 4.8 * inv_sr);
+            let vib = 1.0 + sin(TWO_PI * v.phase_main) * 0.010 * vib_depth * smoothstep(0.0, 15000.0, f32(v.age_samples));
+            let period_target = clamp(sr / (base_freq * vib), 4.0, f32(DELAY_LEN - 4u));
+            let w_fund = TWO_PI * base_freq * vib * inv_sr;
+            let lp_alpha = 0.16; // flute bores are low-loss
+            let tau_comp = lp_phase_delay(lp_alpha, w_fund);
+            let period = max(4.0, period_target - tau_comp);
+
+            let env_target = f32(v.gate) * v.velocity * params.flute_breath;
+            let env_rate = select(0.0024, 0.0014, v.gate == 1u);
+            v.env_level = mix(v.env_level, env_target, env_rate);
+
+            let rd = read_delay_thiran(dl_base, v.write_pos, v.age_samples, period, v.fd_y_prev);
+            v.fd_y_prev = rd.y_prev;
+            let delayed = rd.value;
+
+            // Jet: the bore wave arriving at the embouchure modulates the jet
+            // with a NET POSITIVE loop sign — an open-open pipe reflects without
+            // inversion, so it resonates at ALL harmonics n*f0. Breath scales
+            // both the feedback and the operating-point bias: more air = bigger
+            // compressed AC gain = louder (and the note dies when you stop
+            // blowing, since fb -> 0 with env).
+            let fb = (1.0 + params.flute_jet_aim * 0.4) * (0.3 + v.env_level * 0.9);
+            let bias = v.env_level * (0.45 + params.flute_jet_aim * 0.5 - 0.30);
+            let u = delayed * fb + bias;
+            // Compressive saturation: small-signal slope 1.5 (> 1 bootstraps
+            // the oscillation from breath noise), large-signal slope 0.55
+            // (loop gain falls below 1 => settles a stable limit cycle instead
+            // of running to the clamp rail).
+            let jet = u * (1.5 - 0.95 * (u * u) / (1.0 + u * u));
+
+            // Breathiness: air noise, stronger at attack and with jet aim.
+            let rnd = next_rand(v.rng_state);
+            v.rng_state = rnd.state;
+            let breath = rnd.value * params.flute_air_noise * 0.10 * (0.35 + v.env_level) * (1.0 + params.flute_jet_aim * 0.5);
+
+            let decay = select(0.9930 - params.flute_air_noise * 0.0030, 0.9985 - params.flute_air_noise * 0.0012, v.gate == 1u);
+            v.lp_state = mix(jet, v.lp_state, lp_alpha);
+            var next_val = clamp(v.lp_state * decay + breath, -1.5, 1.5);
+
+            // DC blocker (same as clarinet): loop gain > 1 would rail the
+            // embouchure-bias DC. States: ap_state2 = x[n-1], fd2_y_prev = y[n-1].
+            let hp = next_val - v.ap_state2 + 0.9995 * v.fd2_y_prev;
+            v.ap_state2 = next_val;
+            v.fd2_y_prev = hp;
+
+            delay_lines[dl_base + v.write_pos] = hp;
+            v.write_pos = (v.write_pos + 1u) & DELAY_MASK;
+
+            sample = hp * 0.9 + breath * 1.5;
+            v.energy = mix(v.energy, abs(sample), 0.006);
+            if (v.gate == 0u && v.env_level < 0.001 && v.energy < 0.0004) {
+                v.is_active = 0u;
+            }
+
+        } else if (v.instrument == 8u) {
+            // ==================== 8: TIMPANI (Air-Coupled Membrane Modes) ====================
+            // A kettledrum head couples its lower membrane modes — roughly
+            // 1 : 1.5 : 2 : 2.5, stretched by head tension — plus a low air
+            // "boom" resonance. Felt-mallet strike = pitch-swept thump +
+            // noise slap. Percussion semantics: a struck drum always decays
+            // (peak-follower kill, like mallets — the pedal cannot sustain it).
+            let stretch = 1.0 + params.timpani_inharmonic * 0.12;
+            let ratios = vec4<f32>(1.0, 1.502, 2.012 * stretch, 2.516 * stretch);
+            var strike = 0.0;
+            if (v.age_samples <= 28u) {
+                let rnd = next_rand(v.rng_state);
+                v.rng_state = rnd.state;
+                let thump = sin(f32(v.age_samples) * 0.26) * (1.0 - params.timpani_hardness * 0.55);
+                strike = (thump + rnd.value * params.timpani_hardness * 0.8) * v.velocity * 0.5;
+            }
+            let freqs = clamp(vec4<f32>(base_freq) * ratios, vec4<f32>(20.0), vec4<f32>(sr * 0.45));
+            let w = freqs * (TWO_PI * inv_sr);
+            let base_r = 0.99975 + params.timpani_decay * 0.00020;
+            let radii = vec4<f32>(base_r, base_r - 0.0009, base_r - 0.0028, base_r - 0.0065);
+            let a1 = 2.0 * radii * cos(w);
+            let a2 = radii * radii;
+            let hard = 0.4 + params.timpani_hardness * 0.6;
+            let gains = vec4<f32>(1.0, 0.60, 0.38 * hard, 0.28 * hard);
+            let y0 = gains * strike + a1 * v.modal_y1 - a2 * v.modal_y2;
+            v.modal_y2 = v.modal_y1;
+            v.modal_y1 = y0;
+            // Air boom weights the fundamental on low notes.
+            let boom = 1.0 + params.timpani_boom * 0.8 * (1.0 - smoothstep(120.0, 320.0, base_freq));
+            let t_inst = abs(y0.x) + abs(y0.y) + abs(y0.z) + abs(y0.w);
+            v.energy = select(max(t_inst, v.energy * 0.99995), t_inst, v.age_samples <= 1u);
+            sample = (y0.x + y0.y * 0.8 + y0.z * 0.5 + y0.w * 0.3) * 0.32 * boom;
+            if (v.age_samples > 64u && v.energy < 0.0004) {
+                v.is_active = 0u;
+            }
+
+        } else if (v.instrument == 9u) {
+            // ==================== 9: RHODES ELECTRIC PIANO (Tine + Tone Bar) ====================
+            // A steel tine (high-Q, slightly stretched partials) struck by a
+            // hammer, ring-modulated by the tone bar for the classic E-piano
+            // sparkle, through a tremolo circuit. One-shot semantics (the tine
+            // always rings out; peak-follower kill, like mallets).
+            let ratios = vec4<f32>(1.0, 2.004, 3.010, 4.210);
+            var strike = 0.0;
+            if (v.age_samples <= 22u) {
+                let rnd = next_rand(v.rng_state);
+                v.rng_state = rnd.state;
+                strike = (sin(f32(v.age_samples) * 0.37) * (1.0 - params.rhodes_tone * 0.45) + rnd.value * params.rhodes_buzz * 0.8) * v.velocity * 0.45;
+            }
+            let freqs = clamp(vec4<f32>(base_freq) * ratios, vec4<f32>(20.0), vec4<f32>(sr * 0.45));
+            let w = freqs * (TWO_PI * inv_sr);
+            let base_r = 0.99980 + params.rhodes_decay * 0.00015;
+            let radii = vec4<f32>(base_r, base_r - 0.0011, base_r - 0.0032, base_r - 0.0058);
+            let a1 = 2.0 * radii * cos(w);
+            let a2 = radii * radii;
+            let tone = 0.5 + params.rhodes_tone * 0.5;
+            let gains = vec4<f32>(1.0, 0.55 * tone, 0.35 * tone, 0.22);
+            let y0 = gains * strike + a1 * v.modal_y1 - a2 * v.modal_y2;
+            v.modal_y2 = v.modal_y1;
+            v.modal_y1 = y0;
+            let tine = (y0.x + y0.y * 0.6 + y0.z * 0.35 + y0.w * 0.2) * 0.42;
+            // Tone-bar ring modulator (per-voice integrated phase, 14:1 ratio).
+            // Clamp the ring frequency below Nyquist: above base_freq ~1.7kHz
+            // the unclamped 14x product would alias into inharmonic artifacts.
+            v.phase_main = fract(v.phase_main + min(base_freq * 14.0, sr * 0.45) * inv_sr);
+            let ring = 1.0 + sin(TWO_PI * v.phase_main) * 0.35 * params.rhodes_tone;
+            // Tremolo circuit (per-voice integrated phase).
+            v.phase_sub = fract(v.phase_sub + 5.5 * inv_sr);
+            let trem = 1.0 - 0.30 * params.rhodes_tremolo * (0.5 + 0.5 * sin(TWO_PI * v.phase_sub));
+            sample = tine * ring * trem;
+            let t_inst = abs(y0.x) + abs(y0.y) + abs(y0.z) + abs(y0.w);
+            v.energy = select(max(t_inst, v.energy * 0.99995), t_inst, v.age_samples <= 1u);
+            if (v.age_samples > 64u && v.energy < 0.0004) {
+                v.is_active = 0u;
+            }
+
+        } else if (v.instrument == 10u) {
+            // ==================== 10: GLOCKENSPIEL (Free-Free Steel Bar Modes) ====================
+            // Free-free bar modal ratios 1 : 2.756 : 5.404 : 8.933 — glassy
+            // and bright, with fast-decaying upper partials. A struck bar
+            // always rings out (peak-follower kill, like mallets).
+            let ratios = vec4<f32>(1.0, 2.756, 5.404, 8.933);
+            var strike = 0.0;
+            if (v.age_samples <= 14u) {
+                let rnd = next_rand(v.rng_state);
+                v.rng_state = rnd.state;
+                strike = (sin(f32(v.age_samples) * 0.60) * 0.55 + rnd.value * params.glock_hardness * 0.75) * v.velocity * 0.32;
+            }
+            let freqs = clamp(vec4<f32>(base_freq) * ratios, vec4<f32>(20.0), vec4<f32>(sr * 0.45));
+            let w = freqs * (TWO_PI * inv_sr);
+            let base_r = 0.99985 + params.glock_decay * 0.00012 - params.glock_damp * 0.00030;
+            let radii = vec4<f32>(base_r, base_r - 0.0022, base_r - 0.0058, base_r - 0.0125);
+            let a1 = 2.0 * radii * cos(w);
+            let a2 = radii * radii;
+            let gains = vec4<f32>(0.85, params.glock_brightness, params.glock_brightness * 0.62, params.glock_brightness * 0.38);
+            let y0 = gains * strike + a1 * v.modal_y1 - a2 * v.modal_y2;
+            v.modal_y2 = v.modal_y1;
+            v.modal_y1 = y0;
+            sample = (y0.x + y0.y * 0.9 + y0.z * 0.7 + y0.w * 0.5) * 0.30;
+            let t_inst = abs(y0.x) + abs(y0.y) + abs(y0.z) + abs(y0.w);
+            v.energy = select(max(t_inst, v.energy * 0.99995), t_inst, v.age_samples <= 1u);
+            if (v.age_samples > 64u && v.energy < 0.0004) {
+                v.is_active = 0u;
+            }
+
+        } else if (v.instrument == 11u) {
+            // ==================== 11: HARP (Plucked String + Soundboard Coupling) ====================
+            // Long-sustain plucked waveguide (guitar family, no amp) coupled
+            // to a wooden soundboard: three FIXED body resonances fed by the
+            // bridge force sum the string's harmonics into a warm body — the
+            // board rings at its own pitches regardless of the note (correct
+            // body coloration). The pluck-position comb shapes attack
+            // brightness.
+            let period_target = clamp(sr / base_freq, 4.0, f32(DELAY_LEN - 4u));
+            let w_fund = TWO_PI * base_freq * inv_sr;
+            let lp_alpha = clamp(0.07 + params.harp_string_damp * 0.40, 0.05, 0.55);
+            let tau_comp = lp_phase_delay(lp_alpha, w_fund);
+            let period = max(4.0, period_target - tau_comp);
+
+            var exciter = 0.0;
+            if (v.exciter_samples > 0u) {
+                let rnd = next_rand(v.rng_state);
+                v.rng_state = rnd.state;
+                exciter = rnd.value * v.velocity * 0.65;
+                v.exciter_samples -= 1u;
+            }
+
+            let rd = read_delay_thiran(dl_base, v.write_pos, v.age_samples, period, v.fd_y_prev);
+            v.fd_y_prev = rd.y_prev;
+            let delayed = rd.value;
+            let pluck_tap = read_delay_linear(dl_base, v.write_pos, v.age_samples, max(1.0, period * params.harp_pluck_pos));
+
+            let decay = select(0.9935 - params.harp_string_damp * 0.0045, 0.9990 - params.harp_string_damp * 0.0018, v.gate == 1u);
+            v.lp_state = mix(delayed, v.lp_state, lp_alpha);
+            let next_val = (v.lp_state * decay) + (exciter - pluck_tap * 0.25 * f32(v.exciter_samples > 0u));
+
+            delay_lines[dl_base + v.write_pos] = next_val;
+            v.write_pos = (v.write_pos + 1u) & DELAY_MASK;
+
+            // Soundboard: fixed body resonances excited by bridge force
+            // (= change in string velocity). Bounded (radii < 1), zero DC.
+            let bridge = next_val - v.ap_state1;
+            v.ap_state1 = next_val;
+            let sb_f = vec4<f32>(96.0, 245.0, 470.0, 0.0);
+            let sb_r = vec4<f32>(0.99975, 0.99960, 0.99930, 0.0);
+            let sbw = sb_f * (TWO_PI * inv_sr);
+            let sa1 = 2.0 * sb_r * cos(sbw);
+            let sa2 = sb_r * sb_r;
+            let bmix = params.harp_body_mix;
+            let sb_in = vec4<f32>(bridge * bmix, bridge * bmix * 0.7, bridge * bmix * 0.45, 0.0);
+            let sy0 = sb_in + sa1 * v.modal_y1 - sa2 * v.modal_y2;
+            v.modal_y2 = v.modal_y1;
+            v.modal_y1 = sy0;
+            let body = (sy0.x + sy0.y * 0.7 + sy0.z * 0.45) * 0.55;
+
+            sample = next_val * 0.5 + body * (0.35 + params.harp_brightness * 0.65);
+            v.energy = mix(v.energy, abs(sample), 0.006);
+            if (v.gate == 0u && v.energy < 0.0004 && v.exciter_samples == 0u) {
+                v.is_active = 0u;
+            }
+
+        } else {
+            // Defensive: unknown instrument id renders silence. (The IPC layer
+            // validates the serde enum, so 0..11 always covers real requests.)
+            sample = 0.0;
+        }
+
+        voice_out[out_base + i] = sample;
+    }
+
+    voices[v_idx] = v;
+}

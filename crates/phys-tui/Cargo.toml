@@ -1,0 +1,14 @@
+[package]
+name = "phys-tui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+phys-shared = { path = "../phys-shared" }
+serde_json.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+ratatui = "0.29"
+crossterm = "0.28"
+tokio-tungstenite = "0.24"
+futures-util = "0.3"
