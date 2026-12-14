@@ -257,6 +257,68 @@ fn bow_table_smith(dv: f32, slope: f32) -> f32 {
     return clamp(pow(x, -4.0), 0.01, 0.98);
 }
 
+// ==================== P9.2: T60-normalized decay + human micro-drift ====================
+// T60 = time for amplitude to reach 0.001 (-60 dB). ln(0.001) = -6.90775528.
+
+// Per-CYCLE loop gain of a waveguide that must reach -60 dB in t60_sec. The
+// waveguide refreshes its delay line once per period, so the circulating wave
+// is multiplied by `decay` once per round trip: g^(t60*sr/period) = 0.001.
+fn t60_loop_gain(t60_sec: f32, period_samples: f32, sr: f32) -> f32 {
+    return exp(-6.90775528 * period_samples / (t60_sec * sr));
+}
+
+// Per-SAMPLE amplitude radius of a 2-pole resonator that reaches -60 dB in
+// t60_sec: R^(t60*sr) = 0.001  =>  R = 0.001^(1/(t60*sr)).
+fn t60_sample_radius(t60_sec: f32, sr: f32) -> f32 {
+    return pow(0.001, 1.0 / (t60_sec * sr));
+}
+
+// T60 (seconds) of a modal partial at mode_freq, for an instrument whose
+// fundamental T60 at 440 Hz is t60_base: T60(f) = clamp(t60_base*(440/f)^0.55,
+// 0.04, 12.0). Upper partials die faster than the fundamental (physical
+// direction) but with a MILD 0.55 exponent — the old fixed radius offsets made
+// treble die at ~1/f0 (extreme magnitude).
+fn t60_modal(t60_base: f32, mode_freq: f32) -> f32 {
+    return clamp(t60_base * pow(440.0 / mode_freq, 0.55), 0.04, 12.0);
+}
+
+// Deterministic per-voice pitch detune in +/-1.2 cents (human micro-drift).
+// Hash of the voice index: stable across blocks, no RNG state, and voice 0
+// (the test voice) gets a nonzero value thanks to the salt.
+fn voice_micro_detune(v_idx: u32) -> f32 {
+    var h = (v_idx * 2654435761u) ^ 0x9E3779B9u;
+    h ^= h >> 13u;
+    h ^= h << 7u;
+    h ^= h >> 17u;
+    let u = f32(h & 0xFFFFu) / 32768.0 - 1.0;  // [-1, 1)
+    return pow(2.0, (u * 1.2) / 1200.0);       // +/-1.2 cents in frequency ratio
+}
+
+// Strike pitch-stretch: initial-strike pitch stretch relaxing with a 28 ms
+// time constant (velocity-induced strike stretch, 20-40 ms per the open-items
+// list). +0.4% (~7 cents) at strike -> settles to 1.0; ~78% decayed within the
+// first 2048 samples (42.7 ms) that the pitch tests drop as exciter transient.
+fn strike_pitch_stretch(age_samples: u32, sr: f32) -> f32 {
+    let t = f32(age_samples) / sr;
+    return 1.0 + 0.004 * exp(-t / 0.028);
+}
+
+// Phase lead (in samples) of a 1-pole highpass H(z) = (1 - z^-1)/(1 - a z^-1)
+// at angular frequency w — the mirror of lp_phase_delay, for compensating the
+// in-loop DC blockers' phase at the fundamental. The HP leads phase by
+//   phi(w) = (pi - w)/2 - atan2(a sin w, 1 - a cos w)
+// which at the loop-closing frequency corresponds to phi/w samples of
+// equivalent delay.
+fn hp_phase_lead(a: f32, w: f32) -> f32 {
+    let w_safe = max(w, 1e-5);
+    // arg(1 - e^-jw) = pi/2 - w/2  (numerator zero at DC; the 2j sin(w/2)
+    // factor contributes +pi/2, the e^-jw/2 factor contributes -w/2)
+    let zero_phase = 0.25 * TWO_PI - 0.5 * w_safe;
+    // arg(1 - a e^-jw)  (denominator pole lag)
+    let pole_phase = atan2(a * sin(w_safe), 1.0 - a * cos(w_safe));
+    return (zero_phase - pole_phase) / w_safe;
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let v_idx = gid.x;
@@ -284,8 +346,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         if (v.instrument == 0u) {
             // ==================== 0: GRAND PIANO (Stiffness Dispersion + Unison) ====================
-            let period_target = clamp(sr / base_freq, 4.0, f32(DELAY_LEN - 4u));
-            let w_fund = TWO_PI * base_freq * inv_sr;
+            // P9.2: per-voice micro-detune + strike pitch-stretch feed the period
+            // (the stretch glides the loop period down over 28 ms after the blow,
+            // like a real string settling from hammer deformation).
+            let v_detune = voice_micro_detune(v_idx);
+            let stretch = strike_pitch_stretch(v.age_samples, sr);
+            let freq_eff = base_freq * v_detune * stretch;
+            let period_target = clamp(sr / freq_eff, 4.0, f32(DELAY_LEN - 4u));
+            let w_fund = TWO_PI * freq_eff * inv_sr;
             let disp_c = clamp(params.piano_stiffness * 0.65, 0.0, 0.55);
             let lp_alpha = clamp(0.12 + params.piano_string_damping * 0.50, 0.05, 0.82);
             // Pitch compensation: subtract the phase delay (samples) of the
@@ -338,7 +406,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let contact_w = mix(2400.0, 400.0, v.velocity);
             let contact_env = clamp(1.0 - f32(v.age_samples) / contact_w, 0.0, 1.0);
             let weinreich = 1.0 - 0.0006 * (1.0 - v.velocity * 0.8) * contact_env;
-            let decay = select(0.955, (0.9990 - params.piano_string_damping * 0.0035) * weinreich, v.gate == 1u);
+            // P9.2 register-scaled T60: reg maps 55 Hz -> 0 .. ~2 kHz -> 1
+            // (log2(55) = 5.78, span 5.2 octaves). Bass strings ring up to 11 s,
+            // treble settles to 2.2 s; the damper release is 0.22 s -> 0.08 s.
+            let reg = clamp((log2(base_freq) - 5.78) / 5.2, 0.0, 1.0);
+            let t60 = select(mix(0.22, 0.08, reg), mix(11.0, 2.2, reg), v.gate == 1u);
+            let decay = t60_loop_gain(t60, period, sr) * weinreich;
             v.lp_state = mix(disp2, v.lp_state, lp_alpha);
             let next_val = (v.lp_state * decay) + exciter;
 
@@ -361,8 +434,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         } else if (v.instrument == 1u) {
             // ==================== 1: ELECTRIC GUITAR (Extended Karplus-Strong) ====================
-            let period_target = clamp(sr / base_freq, 4.0, f32(DELAY_LEN - 4u));
-            let w_fund = TWO_PI * base_freq * inv_sr;
+            // P9.2: micro-detune + strike stretch feed the period; register-scaled
+            // T60 (hold 7.5 s bass -> 1.8 s treble, damper release 0.09 s).
+            let v_detune = voice_micro_detune(v_idx);
+            let stretch = strike_pitch_stretch(v.age_samples, sr);
+            let freq_eff = base_freq * v_detune * stretch;
+            let period_target = clamp(sr / freq_eff, 4.0, f32(DELAY_LEN - 4u));
+            let w_fund = TWO_PI * freq_eff * inv_sr;
             let lp_alpha = clamp(0.08 + params.guitar_damping * 0.55, 0.05, 0.85);
             // Pitch compensation: damper lowpass phase delay only (no dispersion
             // all-passes in this loop).
@@ -383,7 +461,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let pluck_tap = read_delay_linear(dl_base, v.write_pos, v.age_samples, max(1.0, period * params.guitar_pluck_pos));
             let pickup_tap = read_delay_linear(dl_base, v.write_pos, v.age_samples, max(1.0, period * params.guitar_pickup_pos));
 
-            let decay = select(0.970, 0.9985 - params.guitar_damping * 0.0055, v.gate == 1u);
+            let reg = clamp((log2(base_freq) - 5.78) / 5.2, 0.0, 1.0);
+            let t60 = select(0.09, mix(7.5, 1.8, reg), v.gate == 1u);
+            let decay = t60_loop_gain(t60, period, sr);
             v.lp_state = mix(delayed, v.lp_state, lp_alpha);
             let next_val = (v.lp_state * decay) + (exciter - pluck_tap * 0.30 * f32(v.exciter_samples > 0u));
 
@@ -485,13 +565,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // blocks, immune to wall-clock jitter and f32 large-time precision).
             v.phase_main = fract(v.phase_main + 5.6 * inv_sr);
             let vib = 1.0 + sin(TWO_PI * v.phase_main) * 0.010 * vib_depth * smoothstep(0.0, 12000.0, f32(v.age_samples));
-            let freq_b = max(50.0, base_freq * vib);
+            // P9.2: per-voice micro-detune (±1.2¢) on the requested pitch.
+            let freq_b = max(50.0, base_freq * voice_micro_detune(v_idx) * vib);
             let w_b = TWO_PI * freq_b * inv_sr;
             // The bridge-line 1-pole (pole 0.28) is IN the loop: subtract its
             // phase delay so the loop closes at the requested pitch.
+            // P9.2: the DC servo (1-pole HP 0.998) on the bridge write path is
+            // ALSO in the loop and LEADS phase — 12.1 samples at 98 Hz (G2
+            // measured +57 cents sharp) but only 0.6 at 440 Hz (A4 nets to
+            // +1.0 cents because the Thiran/tanh pull-down cancels it there).
+            // Compensate with hp_phase_lead, same pattern as the brass DC
+            // blocker: the loop period carries the servo's lead equivalent.
             let lp_a = 0.28;
             let tau_comp = lp_phase_delay(lp_a, w_b);
-            let period_total = clamp(sr / freq_b - tau_comp, 12.0, 1018.0);
+            let period_total = clamp(sr / freq_b - tau_comp + hp_phase_lead(0.998, w_b), 12.0, 1018.0);
 
             // Smooth bow attack & release
             let env_target = f32(v.gate) * v.velocity;
@@ -610,7 +697,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let env_rate = select(0.0045, 0.0018, v.gate == 1u);
             v.env_level = mix(v.env_level, env_target, env_rate);
 
-            let w_f0 = TWO_PI * base_freq * inv_sr;
+            // P9.2: per-voice micro-detune (±1.2¢) — delay period only; the
+            // validated in-loop LP/bias/fb core is untouched.
+            let freq_eff = base_freq * voice_micro_detune(v_idx);
+            let w_f0 = TWO_PI * freq_eff * inv_sr;
             // In-loop LP: constant flute-proven weak pole (0.14–0.26). The
             // release-redesign candidate — a dynamic brightness-tracking pole
             // clamp(0.42 - 0.22*env - 0.10*bright, 0.14, 0.45) — was MEASURED
@@ -623,7 +713,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // subtract its phase delay from the period (same pattern as
             // every other waveguide voice).
             let tau_comp = lp_phase_delay(bore_lp_a, w_f0);
-            let period = clamp(sr / base_freq - tau_comp, 6.0, f32(DELAY_LEN - 4u));
+            // P9.2 low-register pitch compensation: the in-loop DC blocker's
+            // phase LEAD pulls the loop-closing frequency sharp (MEASURED: C3
+            // +30.0 cents). hp_phase_lead gives its phase-lead equivalent in
+            // samples; the compressive valve absorbs most of it, so the measured
+            // coupling factor is ~0.4 (full phi/w over-predicts by ~2.5x and
+            // would sweep A4 to -18 cents). Factor 0.4 centers C3 (-1.2 cents)
+            // and keeps A4 (-4.4) / C6 (-0.05) inside +/-5 cents.
+            let period = clamp(sr / freq_eff - tau_comp + 0.4 * hp_phase_lead(0.995, w_f0), 6.0, f32(DELAY_LEN - 4u));
 
             let rnd = next_rand(v.rng_state);
             v.rng_state = rnd.state;
@@ -662,9 +759,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // ACTIVE lip drive: mouth-pressure BIAS offsets the embouchure
             // operating point; the returning bore wave modulates it
             // NON-INVERTING (net positive loop sign — open-bell reflection).
-            // Compressive limit: small-signal slope 1.5 bootstraps from
-            // breath noise, large-signal slope -> 0.55 settles a stable
-            // limit cycle. fb/bias are the register-wide-stable coefficients
+            // Compressive limit: the small-signal slope bootstraps from breath
+            // noise (P9.2: velocity-dependent below v=0.5 — see the curve
+            // below), large-signal slope -> 0.55 settles a stable limit cycle.
+            // fb/bias are the register-wide-stable coefficients
             // (validated 220–1318 Hz): a stronger-bias variant (bias 0.385)
             // was MEASURED and REJECTED — it pushed the valve operating point
             // into the compressive region (slope 1.12 vs 1.35) and the loop
@@ -674,7 +772,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let fb = (0.55 + params.brass_lip_tension * 0.45) * (0.3 + v.env_level * 0.9) * growl;
             let bias = v.env_level * (0.22 + params.brass_lip_tension * 0.10);
             let u = delayed * fb + bias + chiff * 0.5 + breath_noise;
-            let lip_active = u * (1.5 - 0.95 * (u * u) / (1.0 + u * u));
+            // Compressive saturation limiter: the embouchure valve curve.
+            // Small-signal slope bootstraps from breath noise, large-signal
+            // slope -> 0.55 settles a stable limit cycle.
+            // P9.2 pianissimo embouchure stiffening: below half blow the
+            // small-signal slope rises with the velocity deficit so a v=0.25
+            // note still SPEAKS. MEASURED calibration: the plain 1.5 curve
+            // gives pp loop gain ~0.73*(s0/1.5) ~ 1.03 at s0=2.125 — it DOES
+            // self-start, but the e-fold time is ~70 ms, so the equilibrium
+            // (RMS ~0.0018 in the 290 ms test window) is never reached. At
+            // s0=9.5 the note speaks fast (RMS 0.235) but the equilibrium sits
+            // deep in compression — a peaky, harmonics-splattered cycle whose
+            // fundamental is only +10 dB over the floor. The clean window is
+            // s0 ~ 3-5: 1.7x excess gain (equilibrium inside ~40 ms) with the
+            // cycle gain varying <2x (tonal fundamental). 4.0 * 0.5 = 2.0 of
+            // stiffening at v=0.25 -> s0 = 3.5. A real player grips harder at
+            // soft dynamics; the large-signal slope stays 0.55. At v >= 0.5
+            // the curve is exactly the validated 1.5 -> 0.55 shape, so
+            // register behavior at normal velocities is untouched.
+            let slope_soft = 1.5 + 4.0 * clamp(1.0 - 2.0 * v.velocity, 0.0, 1.0);
+            let lip_active = u * (slope_soft - (slope_soft - 0.55) * (u * u) / (1.0 + u * u));
 
             // RELEASE crossfade: on key-up env collapses, drive_mix -> 0 and
             // the loop becomes the PASSIVE damped bore (delayed * 0.91,
@@ -719,7 +836,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // waveform is removed downstream by the fx_mix master DC blocker
             // (pole 0.9985 ~ 11 Hz), which replaces the old per-voice cubic
             // pre-emphasis (that only cancelled DC for a single dry voice).
-            sample = out_hp * 0.75 * smoothstep(0.0002, 0.004, v.energy + v.env_level);
+            // P9.2 velocity dynamics: the compressive loop self-regulates to
+            // a near velocity-independent amplitude (MEASURED: pp v=0.25
+            // settled 0.36 RMS vs ff v=0.9's 0.23 — a soft blow came out
+            // LOUDER than a hard one). Restoring the dynamics at the radiation
+            // point only — loop, fb, bias, DC blocker untouched: amplitude
+            // ^1.5 (acoustic power ^3, the physical driven-oscillator law),
+            // normalized to exactly 1.0 at the validated v=0.9 operating
+            // point, so every register-wide validation reading is unchanged.
+            let vel_gain = pow(v.velocity / 0.9, 1.5);
+            sample = out_hp * 0.75 * smoothstep(0.0002, 0.004, v.energy + v.env_level) * vel_gain;
 
             v.energy = mix(v.energy, abs(hp_in), 0.01);
             // Guaranteed deactivation: breath is gated and the ring-out is
@@ -756,15 +882,31 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
 
             // 8 parallel 2-pole resonators: y[n] = b0*x + 2*R*cos(w)*y[n-1] - R^2*y[n-2]
-            let freqs_a = clamp(vec4<f32>(base_freq) * ratios_a, vec4<f32>(20.0), vec4<f32>(sr * 0.45));
-            let freqs_b = clamp(vec4<f32>(base_freq) * ratios_b, vec4<f32>(20.0), vec4<f32>(sr * 0.45));
+            // P9.2: per-voice micro-detune on the fundamental; T60 law per partial.
+            let f_eff = base_freq * voice_micro_detune(v_idx);
+            let freqs_a = clamp(vec4<f32>(f_eff) * ratios_a, vec4<f32>(20.0), vec4<f32>(sr * 0.45));
+            let freqs_b = clamp(vec4<f32>(f_eff) * ratios_b, vec4<f32>(20.0), vec4<f32>(sr * 0.45));
             let w_a = freqs_a * (TWO_PI * inv_sr);
             let w_b = freqs_b * (TWO_PI * inv_sr);
 
-            // Decay radii per mode (upper modes decay faster; damper shortens when gate == 0)
-            let base_r = select(0.9965, 0.9988 + params.mallet_decay * 0.0011, v.gate == 1u);
-            let radii_a = vec4<f32>(base_r, base_r - 0.0012, base_r - 0.0035, base_r - 0.0070);
-            let radii_b = vec4<f32>(base_r - 0.0110, base_r - 0.0160, base_r - 0.0220, base_r - 0.0290);
+            // P9.2 decay radii: T60(f) = t60_base*(440/f)^0.55 clamped [0.04, 12] s.
+            // t60_base anchors the 440 Hz fundamental to the CURRENT radius law
+            // (0.9988 + mallet_decay*0.0011 per cycle = 0.384 s at default), so the
+            // register/partial balance is the change, not absolute loudness. The
+            // sustain pedal (gate==1) keeps the full ring; pedal-up scales T60 by
+            // 0.11 — the old 0.9965 damped-radius ratio.
+            let t60_base = -6.90775528 / log(0.9988 + params.mallet_decay * 0.0011) / sr
+                * select(0.11, 1.0, v.gate == 1u);
+            let radii_a = vec4<f32>(
+                t60_sample_radius(t60_modal(t60_base, freqs_a.x), sr),
+                t60_sample_radius(t60_modal(t60_base, freqs_a.y), sr),
+                t60_sample_radius(t60_modal(t60_base, freqs_a.z), sr),
+                t60_sample_radius(t60_modal(t60_base, freqs_a.w), sr));
+            let radii_b = vec4<f32>(
+                t60_sample_radius(t60_modal(t60_base, freqs_b.x), sr),
+                t60_sample_radius(t60_modal(t60_base, freqs_b.y), sr),
+                t60_sample_radius(t60_modal(t60_base, freqs_b.z), sr),
+                t60_sample_radius(t60_modal(t60_base, freqs_b.w), sr));
             let a1_a = 2.0 * radii_a * cos(w_a);
             let a2_a = radii_a * radii_a;
             let a1_b = 2.0 * radii_b * cos(w_b);
@@ -828,8 +970,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // P1 pattern: per-voice integrated mouth-vibrato phase.
             v.phase_main = fract(v.phase_main + 5.2 * inv_sr);
             let vib = 1.0 + sin(TWO_PI * v.phase_main) * 0.014 * vib_depth * smoothstep(0.0, 15000.0, f32(v.age_samples));
-            let period_target = clamp(sr / (2.0 * base_freq * vib), 4.0, f32(DELAY_LEN - 4u));
-            let w_fund = TWO_PI * base_freq * vib * inv_sr;
+            let period_target = clamp(sr / (2.0 * base_freq * voice_micro_detune(v_idx) * vib), 4.0, f32(DELAY_LEN - 4u));
+            let w_fund = TWO_PI * base_freq * voice_micro_detune(v_idx) * vib * inv_sr;
             // Pitch compensation: damper lowpass phase delay at the fundamental
             // (the half-period delay + inversion put the resonance at f0).
             let lp_alpha = clamp(0.10 + params.clarinet_bore_loss * 0.40, 0.05, 0.70);
@@ -907,8 +1049,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let vib_depth = clamp(params.flute_vibrato + globals.mod_wheel * 0.5, 0.0, 1.0);
             v.phase_main = fract(v.phase_main + 4.8 * inv_sr);
             let vib = 1.0 + sin(TWO_PI * v.phase_main) * 0.010 * vib_depth * smoothstep(0.0, 15000.0, f32(v.age_samples));
-            let period_target = clamp(sr / (base_freq * vib), 4.0, f32(DELAY_LEN - 4u));
-            let w_fund = TWO_PI * base_freq * vib * inv_sr;
+            let period_target = clamp(sr / (base_freq * voice_micro_detune(v_idx) * vib), 4.0, f32(DELAY_LEN - 4u));
+            let w_fund = TWO_PI * base_freq * voice_micro_detune(v_idx) * vib * inv_sr;
             let lp_alpha = 0.16; // flute bores are low-loss
             let tau_comp = lp_phase_delay(lp_alpha, w_fund);
             let period = max(4.0, period_target - tau_comp);
@@ -937,9 +1079,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let jet = u * (1.5 - 0.95 * (u * u) / (1.0 + u * u));
 
             // Breathiness: air noise, stronger at attack and with jet aim.
+            // P9.2 release fix: breath tracks the AIRFLOW — the (0.35 + env)
+            // floor must not outlive the note, or the output hisses forever
+            // (MEASURED: tail RMS 0.008 at 0.77 s post-release, v.energy held
+            // above the deactivation floor so the voice never switched off).
+            // The smoothstep gate follows env down (tau ~15 ms, gone by ~70 ms
+            // after key-up) and is exactly 1.0 for any sustained env >= 0.03,
+            // so sustain character (incl. pianissimo flute breathiness at
+            // env ~0.18) is untouched.
             let rnd = next_rand(v.rng_state);
             v.rng_state = rnd.state;
-            let breath = rnd.value * params.flute_air_noise * 0.10 * (0.35 + v.env_level) * (1.0 + params.flute_jet_aim * 0.5);
+            let breath = rnd.value * params.flute_air_noise * 0.10 * (0.35 + v.env_level) * (1.0 + params.flute_jet_aim * 0.5) * smoothstep(0.001, 0.03, v.env_level);
 
             let decay = select(0.9930 - params.flute_air_noise * 0.0030, 0.9985 - params.flute_air_noise * 0.0012, v.gate == 1u);
             v.lp_state = mix(jet, v.lp_state, lp_alpha);
@@ -976,10 +1126,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let thump = sin(f32(v.age_samples) * 0.26) * (1.0 - params.timpani_hardness * 0.55);
                 strike = (thump + rnd.value * params.timpani_hardness * 0.8) * v.velocity * 0.5;
             }
-            let freqs = clamp(vec4<f32>(base_freq) * ratios, vec4<f32>(20.0), vec4<f32>(sr * 0.45));
+            let freqs = clamp(vec4<f32>(base_freq * voice_micro_detune(v_idx)) * ratios, vec4<f32>(20.0), vec4<f32>(sr * 0.45));
             let w = freqs * (TWO_PI * inv_sr);
-            let base_r = 0.99975 + params.timpani_decay * 0.00020;
-            let radii = vec4<f32>(base_r, base_r - 0.0009, base_r - 0.0028, base_r - 0.0065);
+            // P9.2: T60(f) = t60_base*(440/f)^0.55 clamped [0.04, 12] s; t60_base
+            // anchors the 440 Hz fundamental to the current radius law
+            // (0.99975 + timpani_decay*0.00020 = 1.44 s at default). One-shot:
+            // no gate dependence (the pedal cannot sustain a drum).
+            let t60_base = -6.90775528 / log(0.99975 + params.timpani_decay * 0.00020) / sr;
+            let radii = vec4<f32>(
+                t60_sample_radius(t60_modal(t60_base, freqs.x), sr),
+                t60_sample_radius(t60_modal(t60_base, freqs.y), sr),
+                t60_sample_radius(t60_modal(t60_base, freqs.z), sr),
+                t60_sample_radius(t60_modal(t60_base, freqs.w), sr));
             let a1 = 2.0 * radii * cos(w);
             let a2 = radii * radii;
             let hard = 0.4 + params.timpani_hardness * 0.6;
@@ -1009,10 +1167,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 v.rng_state = rnd.state;
                 strike = (sin(f32(v.age_samples) * 0.37) * (1.0 - params.rhodes_tone * 0.45) + rnd.value * params.rhodes_buzz * 0.8) * v.velocity * 0.45;
             }
-            let freqs = clamp(vec4<f32>(base_freq) * ratios, vec4<f32>(20.0), vec4<f32>(sr * 0.45));
+            let freqs = clamp(vec4<f32>(base_freq * voice_micro_detune(v_idx)) * ratios, vec4<f32>(20.0), vec4<f32>(sr * 0.45));
             let w = freqs * (TWO_PI * inv_sr);
-            let base_r = 0.99980 + params.rhodes_decay * 0.00015;
-            let radii = vec4<f32>(base_r, base_r - 0.0011, base_r - 0.0032, base_r - 0.0058);
+            // P9.2: T60(f) = t60_base*(440/f)^0.55 clamped [0.04, 12] s; t60_base
+            // anchors the 440 Hz fundamental to the current radius law
+            // (0.99980 + rhodes_decay*0.00015 = 1.40 s at default). One-shot tine.
+            let t60_base = -6.90775528 / log(0.99980 + params.rhodes_decay * 0.00015) / sr;
+            let radii = vec4<f32>(
+                t60_sample_radius(t60_modal(t60_base, freqs.x), sr),
+                t60_sample_radius(t60_modal(t60_base, freqs.y), sr),
+                t60_sample_radius(t60_modal(t60_base, freqs.z), sr),
+                t60_sample_radius(t60_modal(t60_base, freqs.w), sr));
             let a1 = 2.0 * radii * cos(w);
             let a2 = radii * radii;
             let tone = 0.5 + params.rhodes_tone * 0.5;
@@ -1048,10 +1213,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 v.rng_state = rnd.state;
                 strike = (sin(f32(v.age_samples) * 0.60) * 0.55 + rnd.value * params.glock_hardness * 0.75) * v.velocity * 0.32;
             }
-            let freqs = clamp(vec4<f32>(base_freq) * ratios, vec4<f32>(20.0), vec4<f32>(sr * 0.45));
+            let freqs = clamp(vec4<f32>(base_freq * voice_micro_detune(v_idx)) * ratios, vec4<f32>(20.0), vec4<f32>(sr * 0.45));
             let w = freqs * (TWO_PI * inv_sr);
-            let base_r = 0.99985 + params.glock_decay * 0.00012 - params.glock_damp * 0.00030;
-            let radii = vec4<f32>(base_r, base_r - 0.0022, base_r - 0.0058, base_r - 0.0125);
+            // P9.2: T60(f) = t60_base*(440/f)^0.55 clamped [0.04, 12] s; t60_base
+            // anchors the 440 Hz fundamental to the current radius law
+            // (0.99985 + glock_decay*0.00012 - glock_damp*0.00030 = 1.12 s at
+            // default). One-shot bar.
+            let t60_base = -6.90775528 / log(0.99985 + params.glock_decay * 0.00012 - params.glock_damp * 0.00030) / sr;
+            let radii = vec4<f32>(
+                t60_sample_radius(t60_modal(t60_base, freqs.x), sr),
+                t60_sample_radius(t60_modal(t60_base, freqs.y), sr),
+                t60_sample_radius(t60_modal(t60_base, freqs.z), sr),
+                t60_sample_radius(t60_modal(t60_base, freqs.w), sr));
             let a1 = 2.0 * radii * cos(w);
             let a2 = radii * radii;
             let gains = vec4<f32>(0.85, params.glock_brightness, params.glock_brightness * 0.62, params.glock_brightness * 0.38);
@@ -1073,8 +1246,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // board rings at its own pitches regardless of the note (correct
             // body coloration). The pluck-position comb shapes attack
             // brightness.
-            let period_target = clamp(sr / base_freq, 4.0, f32(DELAY_LEN - 4u));
-            let w_fund = TWO_PI * base_freq * inv_sr;
+            // P9.2: micro-detune + strike stretch feed the period; register-scaled
+            // T60 (hold 9.0 s bass -> 2.4 s treble, damper release 0.18 s).
+            let v_detune = voice_micro_detune(v_idx);
+            let stretch = strike_pitch_stretch(v.age_samples, sr);
+            let freq_eff = base_freq * v_detune * stretch;
+            let period_target = clamp(sr / freq_eff, 4.0, f32(DELAY_LEN - 4u));
+            let w_fund = TWO_PI * freq_eff * inv_sr;
             let lp_alpha = clamp(0.07 + params.harp_string_damp * 0.40, 0.05, 0.55);
             let tau_comp = lp_phase_delay(lp_alpha, w_fund);
             let period = max(4.0, period_target - tau_comp);
@@ -1092,7 +1270,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let delayed = rd.value;
             let pluck_tap = read_delay_linear(dl_base, v.write_pos, v.age_samples, max(1.0, period * params.harp_pluck_pos));
 
-            let decay = select(0.9935 - params.harp_string_damp * 0.0045, 0.9990 - params.harp_string_damp * 0.0018, v.gate == 1u);
+            let reg = clamp((log2(base_freq) - 5.78) / 5.2, 0.0, 1.0);
+            let t60 = select(0.18, mix(9.0, 2.4, reg), v.gate == 1u);
+            let decay = t60_loop_gain(t60, period, sr);
             v.lp_state = mix(delayed, v.lp_state, lp_alpha);
             let next_val = (v.lp_state * decay) + (exciter - pluck_tap * 0.25 * f32(v.exciter_samples > 0u));
 

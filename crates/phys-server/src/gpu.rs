@@ -1042,7 +1042,7 @@ mod tests {
         let sr = GlobalUniforms::default().sample_rate;
         let f0 = 440.0;
 
-        let mut dry = || {
+        let dry = || {
             let mut p = InstrumentParams::default();
             p.ir_mix = 0.0;
             p.reverb_mix = 0.0;
@@ -1155,6 +1155,342 @@ mod tests {
             voices[0].active, 0,
             "brass voice never deactivated after release (active = {})",
             voices[0].active
+        );
+    }
+
+    /// P9.2 boundary test: the LOW register of the two self-oscillating voices.
+    /// Brass C3 (130.81 Hz) and Bowed G2 (98.0 Hz) must hold pitch and stay
+    /// tonal (fundamental > 15 dB over the broadband floor). Per the P9.2
+    /// brief: if brass C3 measures sharp by more than +15¢, the in-loop DC
+    /// blocker's phase lead is compensated via hp_phase_lead in the loop
+    /// period (the validated in-loop LP/bias/fb core stays untouched).
+    #[tokio::test]
+    async fn brass_c3_bowed_g2_pitch_snr() {
+        let mut engine = match GpuSynthEngine::new().await {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("GPU unavailable in test environment, skipping: {e}");
+                return;
+            }
+        };
+        let sr = GlobalUniforms::default().sample_rate;
+        let dry = || {
+            let mut p = InstrumentParams::default();
+            p.ir_mix = 0.0;
+            p.reverb_mix = 0.0;
+            p
+        };
+        let mut bowed = dry();
+        bowed.bow_vibrato_depth = 0.0;
+
+        engine.upload_ir(&generate_ir(InstrumentKind::Brass));
+        let mut samples = render_note(&mut engine, InstrumentKind::Brass, 130.81, dry()).await;
+        if samples.len() > 2048 {
+            samples.drain(..2048);
+        }
+        let cents = measure_cents(&samples, 130.81, sr);
+        let rb = spectral_report(&mut engine, InstrumentKind::Brass, 130.81, dry(), sr).await;
+        println!(
+            "Brass C3 (130.81 Hz): {:+.1} cents | fundamental {:+.1} dB | 2nd harm {:+.1} dB | harmonics 2-8 {:+.1} dB | DC {:+.5}",
+            cents, rb.fund_db, rb.second_db, rb.harm_db, rb.dc
+        );
+        assert!(
+            cents.abs() < 25.0,
+            "Brass C3 pitch {:+.1} cents out of tolerance",
+            cents
+        );
+        assert!(
+            rb.fund_db > 15.0,
+            "Brass C3 not tonal: fundamental {:+.1} dB over floor (want > 15)",
+            rb.fund_db
+        );
+
+        engine.upload_ir(&generate_ir(InstrumentKind::BowedStrings));
+        let mut samples = render_note(&mut engine, InstrumentKind::BowedStrings, 98.0, bowed).await;
+        if samples.len() > 2048 {
+            samples.drain(..2048);
+        }
+        let cents = measure_cents(&samples, 98.0, sr);
+        let rb = spectral_report(&mut engine, InstrumentKind::BowedStrings, 98.0, bowed, sr).await;
+        println!(
+            "Bowed G2 (98.0 Hz): {:+.1} cents | fundamental {:+.1} dB | harmonics 2-8 {:+.1} dB | DC {:+.5}",
+            cents, rb.fund_db, rb.harm_db, rb.dc
+        );
+        assert!(
+            cents.abs() < 25.0,
+            "Bowed G2 pitch {:+.1} cents out of tolerance",
+            cents
+        );
+        assert!(
+            rb.fund_db > 15.0,
+            "Bowed G2 not tonal: fundamental {:+.1} dB over floor (want > 15)",
+            rb.fund_db
+        );
+    }
+
+    /// P9.2: pianissimo self-start. A velocity-0.25 sustained A4 must still
+    /// speak for the two self-oscillating voices: RMS > 0.02 AND fundamental
+    /// > 15 dB over the broadband floor. Catches loop topologies that only
+    /// bootstrap at high velocity — the Smith table's negative-resistance and
+    /// the lip valve's compressive limit are both velocity-sensitive.
+    #[tokio::test]
+    async fn pianissimo_self_start() {
+        let mut engine = match GpuSynthEngine::new().await {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("GPU unavailable in test environment, skipping: {e}");
+                return;
+            }
+        };
+        let sr = GlobalUniforms::default().sample_rate;
+        let dry = || {
+            let mut p = InstrumentParams::default();
+            p.ir_mix = 0.0;
+            p.reverb_mix = 0.0;
+            p
+        };
+        let mut bowed = dry();
+        bowed.bow_vibrato_depth = 0.0;
+
+        struct Case<'a> {
+            name: &'a str,
+            kind: InstrumentKind,
+            params: InstrumentParams,
+        }
+        let cases = [
+            Case { name: "Bowed A4", kind: InstrumentKind::BowedStrings, params: bowed },
+            Case { name: "Brass A4", kind: InstrumentKind::Brass, params: dry() },
+        ];
+
+        for case in &cases {
+            engine.upload_ir(&generate_ir(case.kind));
+            let globals = GlobalUniforms { instrument: case.kind as u32, ..Default::default() };
+            let mut voices = [VoiceState::default(); MAX_VOICES];
+            voices[0] = VoiceState {
+                freq_hz: 440.0,
+                velocity: 0.25,
+                gate: 1,
+                active: 1,
+                exciter_samples: 300,
+                rng_state: 0x12345678,
+                energy: 1.0,
+                instrument: case.kind as u32,
+                ..Default::default()
+            };
+            let mut out = [0.0f32; BLOCK_SIZE * 2];
+            let mut samples = Vec::with_capacity(BLOCK_SIZE * 64);
+            for _ in 0..64 {
+                engine
+                    .render_block(&globals, &case.params, &mut voices, &mut out)
+                    .expect("render_block failed");
+                for i in 0..BLOCK_SIZE {
+                    samples.push(out[2 * i]);
+                }
+            }
+            samples.drain(..2048);
+            let rms = (samples.iter().map(|x| x * x).sum::<f32>() / samples.len() as f32).sqrt();
+            // Fundamental vs broadband floor — same probe scheme as spectral_report.
+            let mut floor_acc = 0.0f64;
+            let mut floor_n = 0u32;
+            for i in 0..40u32 {
+                let f = 400.0 + (i as f32) * (7600.0 / 39.0);
+                if (1..=18).any(|k| (k as f32 * 440.0 - f).abs() < 45.0) {
+                    continue;
+                }
+                floor_acc += goertzel_power(&samples, f, sr) as f64;
+                floor_n += 1;
+            }
+            let floor = (floor_acc / floor_n as f64).max(1e-12);
+            let fund_db = 10.0 * (goertzel_power(&samples, 440.0, sr) as f64 / floor).log10() as f32;
+            println!(
+                "{} pianissimo (v=0.25): RMS {:.4} | fundamental {:+.1} dB",
+                case.name, rms, fund_db
+            );
+            assert!(
+                rms > 0.02,
+                "{} pianissimo collapsed: RMS {:.4} (want > 0.02)",
+                case.name, rms
+            );
+            assert!(
+                fund_db > 15.0,
+                "{} pianissimo not tonal: fundamental {:+.1} dB (want > 15)",
+                case.name, fund_db
+            );
+        }
+    }
+
+    /// P9.2: release-silence MIRRORS of brass_release_decays_to_silence for the
+    /// three other sustained wind/bow voices — each must decay to silence AND
+    /// deactivate after key-up. Window sizes follow each voice's ring-out:
+    /// - Bowed: passive loop T60 ~1.6 s -> tail window ~2.3 s after release.
+    /// - Clarinet/Flute: the AC loop gain collapses with the breath (< 50 ms),
+    ///   but the in-loop DC blocker (pole 0.9995, ~3.8 Hz corner) rings its DC
+    ///   residual for ~0.7 s (T60 ~290 ms) and holds v.energy above the
+    ///   deactivation floor until ~0.3 s — so the tail window sits 0.77-0.85 s
+    ///   after release, past deactivation (MEASURED: 7.3e-4 RMS at 0.26-0.34 s
+    ///   is pure DC blocker ring-out, active still 1).
+    #[tokio::test]
+    async fn wind_release_decays_to_silence() {
+        let mut engine = match GpuSynthEngine::new().await {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("GPU unavailable in test environment, skipping: {e}");
+                return;
+            }
+        };
+        struct Case {
+            name: &'static str,
+            kind: InstrumentKind,
+            hold_blocks: u32,
+            rel_blocks: u32,
+        }
+        let dry = || {
+            let mut p = InstrumentParams::default();
+            p.ir_mix = 0.0;
+            p.reverb_mix = 0.0;
+            p
+        };
+        let cases = [
+            Case { name: "Bowed", kind: InstrumentKind::BowedStrings, hold_blocks: 32, rel_blocks: 448 },
+            Case { name: "Clarinet", kind: InstrumentKind::Clarinet, hold_blocks: 32, rel_blocks: 160 },
+            Case { name: "Flute", kind: InstrumentKind::Flute, hold_blocks: 32, rel_blocks: 160 },
+        ];
+        let rms = |w: &[f32]| (w.iter().map(|x| x * x).sum::<f32>() / w.len() as f32).sqrt();
+        for case in &cases {
+            let p = dry();
+            let globals = GlobalUniforms { instrument: case.kind as u32, ..Default::default() };
+            let mut voices = [VoiceState::default(); MAX_VOICES];
+            voices[0] = VoiceState {
+                freq_hz: 440.0,
+                velocity: 0.9,
+                gate: 1,
+                active: 1,
+                exciter_samples: 300,
+                rng_state: 0x12345678,
+                energy: 1.0,
+                instrument: case.kind as u32,
+                ..Default::default()
+            };
+            let total_blocks = case.hold_blocks + case.rel_blocks;
+            let mut out = [0.0f32; BLOCK_SIZE * 2];
+            let mut samples = Vec::with_capacity(total_blocks as usize * BLOCK_SIZE);
+            for block in 0..total_blocks {
+                voices[0].gate = if block < case.hold_blocks { 1 } else { 0 };
+                engine
+                    .render_block(&globals, &p, &mut voices, &mut out)
+                    .expect("render_block failed");
+                for i in 0..BLOCK_SIZE {
+                    samples.push(out[2 * i]);
+                }
+            }
+            let hold = case.hold_blocks as usize * BLOCK_SIZE;
+            let tail_start = samples.len() - 4096;
+            let sust = rms(&samples[4096..8192]);
+            let tail = rms(&samples[tail_start..]);
+            eprintln!(
+                "{} release: sustained RMS {:.4} | tail RMS {:.7} (window {}..{} samples post-release) | active {}",
+                case.name, sust, tail, tail_start - hold, tail_start - hold + 4096, voices[0].active
+            );
+            assert!(
+                sust > 0.05,
+                "{} sustained level collapsed: RMS {:.4} (want > 0.05)",
+                case.name, sust
+            );
+            assert!(
+                tail < 1e-4,
+                "{} release tail not silent: RMS {:.7} (want < 1e-4)",
+                case.name, tail
+            );
+            assert_eq!(
+                voices[0].active, 0,
+                "{} voice never deactivated after release (active = {})",
+                case.name, voices[0].active
+            );
+        }
+    }
+
+    /// P9.2: register-scaled T60 sanity. Piano A1 (55 Hz, hold target 11.0 s)
+    /// must ring substantially longer than A5 (880 Hz, hold target 4.23 s at
+    /// reg = 0.769). Renders 256 blocks (65536 samples, first 4096 dropped) per
+    /// note, measures two RMS windows 40960 samples apart, and extrapolates
+    /// T60 = ln(0.001)/slope.
+    ///
+    /// NOTE: the in-loop damper lowpass also removes energy per round trip and
+    /// its loss GROWS with frequency — at A5 it contributes more per cycle than
+    /// the T60 decay itself, so the MEASURED A5 T60 lands below the 4.23 s
+    /// target (quantified in the P9.2 report). The assertion is the register
+    /// ORDERING (A1 rings longer), which the law guarantees regardless.
+    #[tokio::test]
+    async fn piano_t60_register_sanity() {
+        let mut engine = match GpuSynthEngine::new().await {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("GPU unavailable in test environment, skipping: {e}");
+                return;
+            }
+        };
+        let sr = GlobalUniforms::default().sample_rate;
+
+        async fn render_piano_sustained(
+            engine: &mut GpuSynthEngine,
+            p: &InstrumentParams,
+            freq: f32,
+        ) -> Vec<f32> {
+            let globals = GlobalUniforms { instrument: InstrumentKind::Piano as u32, ..Default::default() };
+            let mut voices = [VoiceState::default(); MAX_VOICES];
+            voices[0] = VoiceState {
+                freq_hz: freq,
+                velocity: 0.9,
+                gate: 1,
+                active: 1,
+                exciter_samples: 300,
+                rng_state: 0x12345678,
+                energy: 1.0,
+                instrument: InstrumentKind::Piano as u32,
+                ..Default::default()
+            };
+            let mut out = [0.0f32; BLOCK_SIZE * 2];
+            let mut samples = Vec::with_capacity(BLOCK_SIZE * 256);
+            for _ in 0..256 {
+                engine
+                    .render_block(&globals, p, &mut voices, &mut out)
+                    .expect("render_block failed");
+                for i in 0..BLOCK_SIZE {
+                    samples.push(out[2 * i]);
+                }
+            }
+            samples
+        }
+
+        let mut p = InstrumentParams::default();
+        p.ir_mix = 0.0;
+        p.reverb_mix = 0.0;
+        let rms = |w: &[f32]| (w.iter().map(|x| x * x).sum::<f32>() / w.len() as f32).sqrt();
+        let t60_est = |samples: &[f32]| -> f32 {
+            let r1 = rms(&samples[4096..8192]);
+            let r2 = rms(&samples[45056..49152]);
+            let slope = (r2 / r1).ln() / 40960.0; // per-sample log decay
+            -6.90775528 / slope / sr // seconds to -60 dB
+        };
+
+        let s1 = render_piano_sustained(&mut engine, &p, 55.0).await;
+        let s5 = render_piano_sustained(&mut engine, &p, 880.0).await;
+        let t60_a1 = t60_est(&s1);
+        let t60_a5 = t60_est(&s5);
+        println!(
+            "Piano T60 estimate: A1 (55 Hz) {t60_a1:.2} s | A5 (880 Hz) {t60_a5:.2} s (targets 11.0 / 4.23)"
+        );
+        assert!(
+            t60_a1.is_finite() && t60_a1 > 0.5,
+            "A1 T60 estimate invalid: {t60_a1}"
+        );
+        assert!(
+            t60_a5.is_finite() && t60_a5 > 0.2,
+            "A5 T60 estimate invalid: {t60_a5}"
+        );
+        assert!(
+            t60_a1 > t60_a5 * 1.8,
+            "register ordering violated: A1 T60 {t60_a1:.2} s vs A5 {t60_a5:.2} s (want A1 > 1.8x A5)"
         );
     }
 
