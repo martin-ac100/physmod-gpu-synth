@@ -296,11 +296,13 @@ fn voice_micro_detune(v_idx: u32) -> f32 {
 
 // Strike pitch-stretch: initial-strike pitch stretch relaxing with a 28 ms
 // time constant (velocity-induced strike stretch, 20-40 ms per the open-items
-// list). +0.4% (~7 cents) at strike -> settles to 1.0; ~78% decayed within the
-// first 2048 samples (42.7 ms) that the pitch tests drop as exciter transient.
-fn strike_pitch_stretch(age_samples: u32, sr: f32) -> f32 {
+// list). P9.2b: VELOCITY-SQUARED law — 0.006*v^2 at strike (+8.4 cents at
+// v=0.9, +0.65 cents at v=0.25; a hard blow stretches more, matching hammer
+// deformation physics) -> settles to 1.0; ~78% decayed within the first 2048
+// samples (42.7 ms) that the pitch tests drop as exciter transient.
+fn strike_pitch_stretch(velocity: f32, age_samples: u32, sr: f32) -> f32 {
     let t = f32(age_samples) / sr;
-    return 1.0 + 0.004 * exp(-t / 0.028);
+    return 1.0 + 0.006 * velocity * velocity * exp(-t / 0.028);
 }
 
 // Phase lead (in samples) of a 1-pole highpass H(z) = (1 - z^-1)/(1 - a z^-1)
@@ -345,23 +347,81 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         v.age_samples += 1u;
 
         if (v.instrument == 0u) {
-            // ==================== 0: GRAND PIANO (Stiffness Dispersion + Unison) ====================
-            // P9.2: per-voice micro-detune + strike pitch-stretch feed the period
-            // (the stretch glides the loop period down over 28 ms after the blow,
-            // like a real string settling from hammer deformation).
+            // ==================== 0: GRAND PIANO (P9.3: register-split coupled strings) ====================
+            // P9.3 replaces the single-string + synthetic unison_glow model with
+            // a register-split physically coupled waveguide bank (Weinreich
+            // unison piano acoustics):
+            //   - A0..G#1 (< 52 Hz): 1 monochord string, full 2048-tap line (mask 2047u)
+            //   - A1..G#2 (52..105): 2 bichord strings, two 1024-tap lines (mask 1023u)
+            //   - A2..C8  (>= 105):  3 trichord strings, three 512-tap lines (mask 511u)
+            // Strings are passively coupled at the bridge with a CONSERVATIVE
+            // diffusion term: v_br_k = eps * (d_k - mean(neighbour d_k)), so
+            // SUM(v_br) = 0 exactly — energy sloshes between the strings
+            // (sympathetic unison beating) with zero net drain (Weinreich
+            // bridge coupling). The monochord has NO coupling term (a self
+            // term would drain eps/sample and destroy the bass 11 s T60
+            // budget). Unison detune
+            // (piano_detune_cents) + asymmetric strike scaling (1.0, 0.96, 1.03
+            // — the hammer does not load all strings identically) reproduce the
+            // coupled-unison beating the old synthetic unison_glow sines faked.
+            // P9.2: per-voice micro-detune + strike pitch-stretch still feed the period.
             let v_detune = voice_micro_detune(v_idx);
-            let stretch = strike_pitch_stretch(v.age_samples, sr);
+            let stretch = strike_pitch_stretch(v.velocity, v.age_samples, sr);
             let freq_eff = base_freq * v_detune * stretch;
-            let period_target = clamp(sr / freq_eff, 4.0, f32(DELAY_LEN - 4u));
             let w_fund = TWO_PI * freq_eff * inv_sr;
-            let disp_c = clamp(params.piano_stiffness * 0.65, 0.0, 0.55);
-            let lp_alpha = clamp(0.12 + params.piano_string_damping * 0.50, 0.05, 0.82);
+            // P9.3 register split (line geometry + period clamp per register).
+            let mono = base_freq < 52.0;
+            let tri = base_freq >= 105.0;
+            var mask = 2047u;
+            var off_b = 0u;
+            var off_c = 0u;
+            var line_max = 2044.0;
+            if (!mono) {
+                mask = 1023u;
+                off_b = 1024u;
+                line_max = 1020.0;
+            }
+            if (tri) {
+                mask = 511u;
+                off_b = 512u;
+                off_c = 1024u;
+                line_max = 508.0;
+            }
+            // P9.3 pitch-scaled stiffness: the dispersion coefficient grows with
+            // register — thinner treble strings carry proportionally more
+            // bending-stiffness inharmonicity (the piano's B coefficient rises
+            // up the keyboard).
+            let reg = clamp((log2(base_freq) - 5.78) / 5.2, 0.0, 1.0);
+            let disp_c = clamp(params.piano_stiffness * mix(0.45, 0.85, reg), 0.0, 0.55);
+            // P9.3 register-scaled RADIATION lowpass: lp_alpha = mix(1.0, 0.38,
+            // reg) is the output-path 1-pole passthrough weight (pole = 1 -
+            // lp_alpha). The damper LP sits in the RADIATION path ONLY, not the
+            // sustain loop: bass lp_alpha = 1.0 -> pure passthrough; treble
+            // lp_alpha = 0.38 -> the soundboard filter mellows the radiated
+            // spectrum (pole 0.62, up to -12 dB at Nyquist). Keeping it OUT of
+            // the loop is what makes the T60 law exact: an in-loop LP would
+            // need magnitude compensation (lp_comp > 1), which over-boosts DC
+            // (MEASURED: -0.032 DC at A5 — the DC loop gain exceeded 1 and DC
+            // grew exponentially), and the loop stays gain < 1 at ALL
+            // frequencies (no DC blocker needed).
+            let lp_alpha = mix(1.0, 0.38, reg);
             // Pitch compensation: subtract the phase delay (samples) of the
-            // in-loop filters — 2x dispersion all-pass + damper lowpass — at the
-            // fundamental. The fractional delay itself is neutral (Thiran delay
-            // equals its own frac), so only these need subtracting.
-            let tau_comp = 2.0 * ap_phase_delay(disp_c, w_fund) + lp_phase_delay(lp_alpha, w_fund);
-            let period = max(4.0, period_target - tau_comp);
+            // in-loop filters — the 2x dispersion all-pass — at the fundamental.
+            // The fractional delay itself is neutral (Thiran delay equals its
+            // own frac), so only these need subtracting. (The radiation LP is
+            // NOT in the loop — no phase term for it here.)
+            let tau_comp = 2.0 * ap_phase_delay(disp_c, w_fund);
+            // Per-string periods: unison detune around the nominal (trichord
+            // keeps the middle string at nominal; bichord splits symmetrically),
+            // each clamped to its own sub-line length.
+            let det_up = pow(2.0, params.piano_detune_cents / 1200.0);
+            let det_dn = pow(2.0, -params.piano_detune_cents / 1200.0);
+            let fa = select(freq_eff * det_dn, freq_eff, mono);
+            let fb = select(freq_eff, freq_eff * det_up, !mono && !tri);
+            let fc = freq_eff * det_up;
+            let pa = max(4.0, clamp(sr / fa - tau_comp, 4.0, line_max));
+            let pb = max(4.0, clamp(sr / fb - tau_comp, 4.0, line_max));
+            let pc = max(4.0, clamp(sr / fc - tau_comp, 4.0, line_max));
 
             if (v.exciter_samples > 0u) {
                 v.exciter_samples -= 1u;
@@ -386,16 +446,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let bright = 0.40 + 0.60 * params.piano_hammer_hardness;
                 exciter = (tone * (1.0 - bright * 0.6) + rnd.value * bright) * env * v.velocity * 0.60;
             }
-
-            let rd = read_delay_thiran(dl_base, v.write_pos, v.age_samples, period, v.fd_y_prev);
-            v.fd_y_prev = rd.y_prev;
-            let delayed = rd.value;
-            // Cascaded 2-stage all-pass dispersion for steel wire inharmonicity
-            let ap1 = allpass_1(delayed, disp_c, v.ap_state1);
-            v.ap_state1 = ap1.state;
-            let ap2 = allpass_1(ap1.value, disp_c, v.ap_state2);
-            v.ap_state2 = ap2.state;
-            let disp2 = ap2.value;
+            v.phase_main = fract(v.phase_main + base_freq * inv_sr);
 
             // P4: Weinreich hammer-string coupling. While the hammer is still
             // in contact with the string after the strike, its inertia loads
@@ -409,25 +460,103 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // P9.2 register-scaled T60: reg maps 55 Hz -> 0 .. ~2 kHz -> 1
             // (log2(55) = 5.78, span 5.2 octaves). Bass strings ring up to 11 s,
             // treble settles to 2.2 s; the damper release is 0.22 s -> 0.08 s.
-            let reg = clamp((log2(base_freq) - 5.78) / 5.2, 0.0, 1.0);
             let t60 = select(mix(0.22, 0.08, reg), mix(11.0, 2.2, reg), v.gate == 1u);
-            let decay = t60_loop_gain(t60, period, sr) * weinreich;
-            v.lp_state = mix(disp2, v.lp_state, lp_alpha);
-            let next_val = (v.lp_state * decay) + exciter;
+            // P9.3 bridge coupling coefficient (Weinreich): fractional energy
+            // exchange each string has with its unison neighbours. CONSERVATIVE
+            // diffusion form — v_br_k = eps * (d_k - mean(neighbours)) — so
+            // SUM(v_br) = 0 exactly: energy sloshes between the strings
+            // (sympathetic unison beating) with ZERO net drain. The brief's
+            // literal "subtract eps*sum(lp) from every string" is DISSIPATIVE
+            // (MEASURED: 2*eps per sample = ~3%/cycle drain at A5 collapsed
+            // T60 from 4.23 s to 0.16 s) — the diffusion form is the physically
+            // correct passive-coupling reading.
+            let eps = 0.0003;
+            // Asymmetric strike scaling: the hammer loads the strings unevenly.
+            let strike_b = select(0.96, 1.03, !mono && !tri);
+            let strike_c = 1.03;
 
-            delay_lines[dl_base + v.write_pos] = next_val;
+            // --- Reads + dispersion for all strings (coupling needs all d_k) ---
+            // String A loop state: fd_y_prev (Thiran), ap_state1/2 (dispersion).
+            let rd_a = read_delay_thiran_masked(dl_base, v.write_pos, v.age_samples, pa, v.fd_y_prev, mask);
+            let ap1a = allpass_1(rd_a.value, disp_c, v.ap_state1);
+            let ap2a = allpass_1(ap1a.value, disp_c, v.ap_state2);
+            let d_a = ap2a.value;
+            // String B loop state: modal_y1 = [thiran_y_prev, ap1_state, ap2_state, unused].
+            var d_b = 0.0;
+            var rd_b_y = 0.0;
+            var ap1b_s = 0.0;
+            var ap2b_s = 0.0;
+            if (!mono) {
+                let rd_b = read_delay_thiran_masked(dl_base + off_b, v.write_pos, v.age_samples, pb, v.modal_y1.x, mask);
+                let ap1b = allpass_1(rd_b.value, disp_c, v.modal_y1.y);
+                let ap2b = allpass_1(ap1b.value, disp_c, v.modal_y1.z);
+                d_b = ap2b.value;
+                rd_b_y = rd_b.y_prev;
+                ap1b_s = ap1b.state;
+                ap2b_s = ap2b.state;
+            }
+            // String C loop state: modal_y2 = [thiran_y_prev, ap1_state, ap2_state, unused].
+            var d_c = 0.0;
+            var rd_c_y = 0.0;
+            var ap1c_s = 0.0;
+            var ap2c_s = 0.0;
+            if (tri) {
+                let rd_c = read_delay_thiran_masked(dl_base + off_c, v.write_pos, v.age_samples, pc, v.modal_y2.x, mask);
+                let ap1c = allpass_1(rd_c.value, disp_c, v.modal_y2.y);
+                let ap2c = allpass_1(ap1c.value, disp_c, v.modal_y2.z);
+                d_c = ap2c.value;
+                rd_c_y = rd_c.y_prev;
+                ap1c_s = ap1c.state;
+                ap2c_s = ap2c.state;
+            }
+
+            // --- Conservative bridge coupling (diffusion): v_br_k = eps*(d_k - mean(neighbours)),
+            // SUM(v_br) = 0 exactly. Neighbour mean: bichord -> {B}; trichord -> {B, C};
+            // monochord -> NO coupling (single string — gating is essential: an
+            // ungated self term would drain eps/sample and kill the 11 s bass T60).
+            let mean_bc = select(d_b, (d_b + d_c) * 0.5, tri);
+            let mean_ac = select(d_a, (d_a + d_c) * 0.5, tri);
+            let mean_ab = (d_a + d_b) * 0.5;
+
+            // --- String A write (all registers) ---
+            let v_br_a = select(eps * (d_a - mean_bc), 0.0, mono);
+            let next_a = (d_a - v_br_a) * (t60_loop_gain(t60, pa, sr) * weinreich) + exciter;
+            delay_lines[dl_base + (v.write_pos & mask)] = next_a;
+            v.fd_y_prev = rd_a.y_prev;
+            v.ap_state1 = ap1a.state;
+            v.ap_state2 = ap2a.state;
+
+            // --- String B write (bichord/trichord) ---
+            var next_b = 0.0;
+            if (!mono) {
+                let v_br_b = eps * (d_b - mean_ac);
+                next_b = (d_b - v_br_b) * (t60_loop_gain(t60, pb, sr) * weinreich) + exciter * strike_b;
+                delay_lines[dl_base + off_b + (v.write_pos & mask)] = next_b;
+                v.modal_y1 = vec4(rd_b_y, ap1b_s, ap2b_s, 0.0);
+            }
+
+            // --- String C write (trichord only) ---
+            var next_c = 0.0;
+            if (tri) {
+                let v_br_c = eps * (d_c - mean_ab);
+                next_c = (d_c - v_br_c) * (t60_loop_gain(t60, pc, sr) * weinreich) + exciter * strike_c;
+                delay_lines[dl_base + off_c + (v.write_pos & mask)] = next_c;
+                v.modal_y2 = vec4(rd_c_y, ap1c_s, ap2c_s, 0.0);
+            }
+
             v.write_pos = (v.write_pos + 1u) & DELAY_MASK;
 
-            // 3-string unison chorus beating (main waveguide + 2 detuned phase-coupled partials)
-            let det_up = pow(2.0, params.piano_detune_cents / 1200.0);
-            let det_dn = pow(2.0, -params.piano_detune_cents / 1200.0);
-            v.phase_main = fract(v.phase_main + base_freq * inv_sr);
-            v.phase_sub = fract(v.phase_sub + base_freq * det_dn * inv_sr);
-            v.phase_sup = fract(v.phase_sup + base_freq * det_up * inv_sr);
-            let unison_glow = (sin(TWO_PI * v.phase_sub) + sin(TWO_PI * v.phase_sup)) * v.energy * 0.16;
-
-            sample = next_val + unison_glow;
-            v.energy = mix(v.energy, abs(next_val), 0.004);
+            // Bridge sum output, level-compensated per register so perceived
+            // loudness stays register-invariant (old single-loop model = 1.0),
+            // radiated through the register-scaled output lowpass (P9.3:
+            // lp_alpha = mix(1.0, 0.38, reg) — bass pure, treble mellow).
+            var out_sum = next_a;
+            if (!mono) { out_sum += next_b; }
+            if (tri) { out_sum += next_c; }
+            let out_scale = select(1.0, select(0.34, 0.5, tri), mono);
+            sample = mix(v.lp_state, out_sum * out_scale, lp_alpha);
+            v.lp_state = sample;
+            v.energy = mix(v.energy, abs(sample), 0.004);
             if (v.gate == 0u && v.energy < 0.0003 && v.exciter_samples == 0u) {
                 v.is_active = 0u;
             }
@@ -437,7 +566,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // P9.2: micro-detune + strike stretch feed the period; register-scaled
             // T60 (hold 7.5 s bass -> 1.8 s treble, damper release 0.09 s).
             let v_detune = voice_micro_detune(v_idx);
-            let stretch = strike_pitch_stretch(v.age_samples, sr);
+            let stretch = strike_pitch_stretch(v.velocity, v.age_samples, sr);
             let freq_eff = base_freq * v_detune * stretch;
             let period_target = clamp(sr / freq_eff, 4.0, f32(DELAY_LEN - 4u));
             let w_fund = TWO_PI * freq_eff * inv_sr;
@@ -640,7 +769,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // Warm bridge-velocity output: the in-loop LP state. NO
             // differentiator (the P2 output HP boosted rosin hiss ~15 dB over
             // the weak fundamental).
-            sample = v.lp_state * 0.85;
+            // P9.2b radiation-point velocity dynamics (same pattern as brass):
+            // the Smith-table loop self-regulates to a near velocity-
+            // independent amplitude (measured: pp sat only ~2.8 dB below ff),
+            // so dynamics are carried at the radiation point ONLY — the loop
+            // and Smith table are untouched. Exactly 1.0 at the validated
+            // v=0.9; widens the pp/ff dynamic range (~ -13 dB at v=0.25).
+            sample = v.lp_state * 0.85 * pow(v.velocity / 0.9, 1.2);
 
             v.energy = mix(v.energy, abs(sample), 0.005);
             if (v.gate == 0u && v.env_level < 0.001 && v.energy < 0.0004) {
@@ -1249,7 +1384,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // P9.2: micro-detune + strike stretch feed the period; register-scaled
             // T60 (hold 9.0 s bass -> 2.4 s treble, damper release 0.18 s).
             let v_detune = voice_micro_detune(v_idx);
-            let stretch = strike_pitch_stretch(v.age_samples, sr);
+            let stretch = strike_pitch_stretch(v.velocity, v.age_samples, sr);
             let freq_eff = base_freq * v_detune * stretch;
             let period_target = clamp(sr / freq_eff, 4.0, f32(DELAY_LEN - 4u));
             let w_fund = TWO_PI * freq_eff * inv_sr;

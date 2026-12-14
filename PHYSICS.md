@@ -21,6 +21,11 @@ Two compute passes per 256-sample block (5.33 ms @ 48 kHz):
    **Per-voice multi-timbral (P8):** the instrument branch is selected by
    `v.instrument` (stamped at note allocation), NOT the global uniform — a
    ringing voice keeps its physics when the instrument selector changes.
+   **Register-split string bank (P9.3):** the grand piano voice runs 1–3
+   physically coupled waveguides inside its own delay slice (monochord /
+   bichord / trichord by register — `2047u` / `1023u` / `511u` sub-lines via
+   `read_delay_thiran_masked`), bridge-coupled by a conservative diffusion
+   term; see section 1 (Grand Piano).
 2. **`fx_mix.wgsl`** — FX pass. One workgroup of 256 threads, one thread per
    sample: dry mixdown (index-based pan), 256-tap FIR convolution (2048 for
    piano), 8-channel FDN reverb, Doppler Leslie, tanh output.
@@ -55,17 +60,45 @@ feed DC into the FDN reverb.
 
 ## 1. Grand Piano (`instrument == 0`)
 
-**Physical system:** steel string with bending stiffness (inharmonicity), felt
-hammer strike with velocity-dependent contact, 3-string unison, spruce
-soundboard radiation.
+**Physical system:** steel strings with bending stiffness (inharmonicity), felt
+hammer strike with velocity-dependent contact, register-split multi-string
+unison (monochord / bichord / trichord), spruce soundboard radiation.
 
-**Algorithm (waveguide + dispersion + Weinreich hammer):**
+**Algorithm (P9.3: register-split coupled waveguide bank + dispersion + Weinreich hammer):**
 
-- Waveguide: Thiran round-trip delay, `period_target = sr/f0`, minus compensation
-  for 2× dispersion all-pass + damper lowpass phase delays at f0.
-- **Stiffness dispersion:** cascaded 2-stage 1st-order all-pass
-  (`disp_c = 0.65·piano_stiffness`, clamped ≤ 0.55) stretches upper partials
-  sharp — the piano inharmonicity signature.
+- **Register split (P9.3):** real grands split the bass into single heavy
+  strings, the lower-middle into pairs (bichords), and everything above ~A2
+  into threes (trichords). The voice runs the matching number of coupled
+  waveguides inside its own 2048-sample delay slice:
+  - `base_freq < 52 Hz` (A0..G#1): 1 monochord string — full 2048-tap line (mask `2047u`).
+  - `52..105 Hz` (A1..G#2): 2 bichord strings — two 1024-tap lines (mask `1023u`, offsets `dl_base`, `dl_base+1024u`).
+  - `>= 105 Hz` (A2..C8): 3 trichord strings — three 512-tap lines (mask `511u`, offsets `dl_base`, `dl_base+512u`, `dl_base+1024u`).
+  The register is selected per-sample from `base_freq` (pitch-bend included), so
+  bends crossing a boundary stay inside the delay budget; the shared
+  `write_pos` is masked per line (`& 2047u` / `& 1023u` / `& 511u`) so every
+  line gets one write per sample. String B/C loop state lives in
+  `modal_y1`/`modal_y2` as `[thiran_y_prev, ap1_state, ap2_state, unused]`.
+- **Weinreich bridge coupling (P9.3):** the strings are passively coupled at
+  the bridge by a CONSERVATIVE diffusion term `v_br_k = eps·(d_k − mean(neighbour d_k))`,
+  `eps = 0.0003`, subtracted from each string before decay. `SUM(v_br) = 0`
+  exactly — energy sloshes between the strings (sympathetic unison beating)
+  with zero net drain. (The dissipative reading — subtract `eps·Σlp` from every
+  string — was MEASURED to drain ~3%/cycle at A5 and collapse T60 from 4.23 s
+  to 0.16 s; the diffusion form is the physically correct passive coupling.)
+  The monochord has no coupling term (a self term would drain eps/sample and
+  kill the 11 s bass T60 budget). Unison detune (`piano_detune_cents`: middle
+  string at nominal, outers ±) plus asymmetric strike scaling (1.0, 0.96, 1.03
+  — the hammer loads the strings unevenly) produce the coupled-unison beating
+  the old synthetic `unison_glow` sines faked.
+- Waveguide per string: Thiran round-trip delay, `period_target = sr/f_k`
+  (per-string detuned frequency), minus compensation for the 2× dispersion
+  all-pass phase delays at f0; period clamped to the sub-line length
+  (2044 / 1020 / 508).
+- **Stiffness dispersion (pitch-scaled, P9.3):** cascaded 2-stage 1st-order
+  all-pass `disp_c = piano_stiffness·mix(0.45, 0.85, reg)` (clamped ≤ 0.55) —
+  the dispersion coefficient grows with register (thin treble strings carry
+  proportionally more bending-stiffness inharmonicity) — stretching upper
+  partials sharp: the piano inharmonicity signature.
 - **P4 velocity hammer (Weinreich):** contact pulse width scales inversely with
   strike velocity: `pulse_w = mix(300, 64, velocity)` samples. Hard blow = short
   broadband kick (bright spectrum, fast rebound); soft blow = long gentle push
@@ -77,16 +110,41 @@ soundboard radiation.
   motion. Contact window `mix(2400, 400, velocity)` samples; extra loop loss
   `1 − 0.0006·(1−0.8·velocity)·contact_env` — soft strikes lose more low-partial
   energy (mellower decay), hard strikes rebound quickly (brighter).
-- **Unison chorus:** two extra detuned sine voices (±`piano_detune_cents`) with
-  integrated phases, gated by the string's peak energy — the beating glow of a
-  real 3-string unison.
+- **T60 law + radiation lowpass (P9.3):** register-scaled hold T60 (11.0 s bass
+  → 2.2 s treble; damper release 0.22 s → 0.08 s) as in P9.2. The damper
+  lowpass `lp_alpha = mix(1.0, 0.38, reg)` lives in the RADIATION path ONLY
+  (output 1-pole, pole = 1−lp_alpha): bass radiates pure, treble radiation is
+  mellowed by the soundboard filter. Keeping the LP out of the sustain loop
+  makes the T60 law exact — an in-loop LP would need magnitude compensation
+  (> 1), which over-boosts DC (MEASURED: −0.032 DC at A5, DC loop gain > 1),
+  and the loop stays gain < 1 at ALL frequencies (no DC blocker needed).
 - Radiation: 2048-tap procedural spruce soundboard IR (5 modal decays tuned to
   ring across the full 43 ms window) in the FX pass.
 
-**Known approximations:** single waveguide + synthetic detuned sines instead of
-3 coupled physical strings; the hammer is a prescribed exciter, not a
-two-mass contact simulator (Weinreich is modeled through pulse width + contact
-damping, not integrated contact dynamics).
+**Measured baseline (P9.3, dry, v = 0.9, 14336-sample window after the 2048-sample exciter drop):**
+
+| Register | Pitch | RMS | DC |
+|---|---|---|---|
+| Monochord E1 (41.20 Hz) | −1.0¢ | 0.0061 | +0.00001 |
+| Bichord C2 (65.41 Hz) | +3.0¢ | 0.0318 | +0.00005 |
+| Trichord A4 (440.0 Hz) | +1.0¢ | 0.1240 | −0.00025 |
+| Trichord A5 (880.0 Hz) | +1.0¢ | 0.1136 | +0.00086 |
+
+Release (A4, gate = 0): deactivated 133 ms after note-off, tail RMS 0.0.
+T60: A1 11.24 s (target 11.0 — P9.2 measured 6.37), A5 2.60 s (target 4.23 —
+P9.2 measured 1.78; the two-window estimator now reads through the coupled
+strings' beating envelope). Known register LEVEL GAP: the bass monochord sits
+~25 dB below treble — the register-INDEPENDENT hammer pulse (92 samples at
+v = 0.9) couples weakly into long-period bass modes (E1: 0.08 of a 1162-sample
+period vs ~1 full cycle at A4). Proposed fix: register-scaled pulse width /
+strike energy (bass hammers are larger and contact longer) — deferred.
+
+**Known approximations:** the hammer is a prescribed exciter, not a two-mass
+contact simulator (Weinreich is modeled through pulse width + contact damping,
+not integrated contact dynamics); the radiation lowpass is a voicing filter,
+not a measured soundboard transfer function; the bass exciter-coupling gap is
+uncorrected; the coupling coefficient eps = 0.0003 is a first-principles guess
+(conservative by construction, so it cannot destabilize the bank).
 
 ## 2. Electric Guitar (`instrument == 1`)
 
