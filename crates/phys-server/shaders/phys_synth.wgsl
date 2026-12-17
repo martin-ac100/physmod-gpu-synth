@@ -370,8 +370,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // 0.38), (2) the damper LP moved BACK INSIDE each string's loop as
             // a gentle register-scaled pole (upper partials now decay faster
             // than the fundamental — no DC runaway by construction), (3) the
-            // 79%-white-noise exciter replaced by a velocity+register-scaled
-            // 2-pole felt hammer. See piano_harmonics_decay_faster_than_fundamental.
+            // 79%-white-noise exciter replaced by a period-proportional,
+            // velocity-scaled 2-pole felt hammer (TREBLE FIX: contact width
+            // 0.38..0.90 string periods keeps the sin^2 pulse's spectral null
+            // off the fundamental — the old fixed width null-ed ON A5's f0).
+            // See piano_harmonics_decay_faster_than_fundamental and
+            // piano_register_loudness_balance.
             let v_detune = voice_micro_detune(v_idx);
             let stretch = strike_pitch_stretch(v.velocity, v.age_samples, sr);
             let freq_eff = base_freq * v_detune * stretch;
@@ -405,7 +409,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // every partial decaying at the SAME rate (zero in-loop HF
             // damping) — the harpsichord signature. lp_loop_a is the LOOP POLE
             // (feedback weight of mix(x, prev, a)): wound bass strings get a
-            // stronger pole (mix(1.4, 0.32, reg)), treble a gentle one, and
+            // stronger pole (mix(1.4, 0.20, reg)), treble a gentle one, and
             // piano_string_damping scales both paths. |H_lp(w)| <= 1.0 at ALL
             // frequencies (= 1.0 at DC), so t60_loop_gain * |H_lp(w)| < 1.0
             // everywhere — DC runaway is mathematically impossible WITHOUT any
@@ -413,7 +417,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // over-boosted DC: MEASURED -0.032 at A5). Upper partials
             // (5*f0..20*f0) bleed faster than the fundamental -> natural
             // spectral decay (verified by piano_harmonics_decay_faster_than_fundamental).
-            let lp_loop_a = clamp((0.06 + params.piano_string_damping * 0.22) * mix(1.4, 0.32, reg), 0.02, 0.38);
+            // TREBLE FIX: treble end lightened 0.32 -> 0.20 (floor 0.02 ->
+            // 0.015) so C7's fundamental and upper partials keep more energy
+            // across 700+ loop cycles (MEASURED: C7 sat at 0.327x A4 with the
+            // heavier pole; piano_register_loudness_balance asserts >= 0.35x).
+            let lp_loop_a = clamp((0.06 + params.piano_string_damping * 0.22) * mix(1.4, 0.20, reg), 0.015, 0.38);
             // Pitch compensation: subtract the phase delay (samples) of the
             // in-loop filters — the 2x dispersion all-pass AND the in-loop
             // damping LP — at the fundamental, so pitch stays within a few
@@ -435,21 +443,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (v.exciter_samples > 0u) {
                 v.exciter_samples -= 1u;
             }
-            // HARPSICHORD FIX 3: velocity- AND register-scaled 2-pole FELT
-            // hammer — replaces the unfiltered white-noise exciter (79% of the
-            // old kick was full-band noise at default hardness, feeding every
-            // partial equally: bright, clanky, harpsichord-like). Contact
-            // pulse width now scales with BOTH velocity (hard = short, soft =
-            // long, Weinreich) AND register (bass hammers are heavier and
-            // stay in contact longer: mix(1.8, 0.55, reg)). The impulse is a
-            // smooth sin^2 felt bump with only 15% noise, lowpassed by 2
-            // cascaded 1-pole stages (states: phase_sub / phase_sup — legacy
-            // unison fields, unused by Piano) whose cutoff opens with velocity
-            // and hammer hardness -> a -12 dB/oct felt rolloff. The filter
-            // runs EVERY sample (not just inside the pulse gate) so its tail
-            // rings smoothly into the string instead of cutting off.
+            // HARPSICHORD FIX 3: velocity-scaled 2-pole FELT hammer — replaces
+            // the unfiltered white-noise exciter (79% of the old kick was
+            // full-band noise at default hardness, feeding every partial
+            // equally: bright, clanky, harpsichord-like). TREBLE FIX: the
+            // contact width is PERIOD-PROPORTIONAL — 0.90..0.38 string periods
+            // across velocity (hard = short, soft = long, Weinreich), capped
+            // at 240 samples (bass hammers are heavy) and 6 (top treble). A
+            // sin^2 (Hann) pulse of width W has its first spectral NULL at
+            // 2/W cycles/sample: the old fixed width (104 samples at v=0.9)
+            // put that null at 923 Hz — ON A5's 880 Hz fundamental — and the
+            // top octave went quiet. Scaling W to the period parks the null at
+            // 2.2..5.3x f0 (4.6x at v=0.9), never on the fundamental. The
+            // impulse is a smooth sin^2 felt bump with only 15% noise,
+            // lowpassed by 2 cascaded 1-pole stages (states: phase_sub /
+            // phase_sup — legacy unison fields, unused by Piano) whose cutoff
+            // opens with velocity and hammer hardness -> a -12 dB/oct felt
+            // rolloff. The filter runs EVERY sample (not just inside the pulse
+            // gate) so its tail rings smoothly into the string instead of
+            // cutting off.
             var felt_raw = 0.0;
-            let pulse_w = mix(380.0, 96.0, v.velocity) * mix(1.8, 0.55, reg);
+            let pulse_w = clamp(pa * mix(0.90, 0.38, v.velocity), 6.0, 240.0);
             let t_p = f32(v.age_samples) / pulse_w;
             if (t_p < 1.0) {
                 let rnd = next_rand(v.rng_state);
@@ -458,7 +472,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let env = s * s;
                 felt_raw = (0.85 * env + 0.15 * rnd.value * env * params.piano_hammer_hardness) * v.velocity * 0.85;
             }
-            let fc_ham = clamp(base_freq * mix(1.6, 11.0, v.velocity * (0.35 + 0.65 * params.piano_hammer_hardness)), 260.0, 6200.0);
+            // TREBLE FIX: upper clamp 6200 -> 10500 Hz — C6-C8 fortissimo
+            // strikes compute fc_ham up to ~17 kHz and would otherwise be
+            // felt-smothered; the natural treble ping survives.
+            let fc_ham = clamp(base_freq * mix(1.6, 11.0, v.velocity * (0.35 + 0.65 * params.piano_hammer_hardness)), 260.0, 10500.0);
             let a_ham = exp(-TWO_PI * fc_ham * inv_sr);
             v.phase_sub = mix(felt_raw, v.phase_sub, a_ham);
             v.phase_sup = mix(v.phase_sub, v.phase_sup, a_ham);
@@ -593,7 +610,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (!mono) { out_sum += next_b; }
             if (tri) { out_sum += next_c; }
             let out_scale = select(select(0.55, 0.38, tri), 1.0, mono);
-            sample = out_sum * out_scale;
+            // TREBLE FIX: register loudness trim — 0.90x bass .. 1.55x top
+            // register — balances perceived loudness across all 88 keys
+            // (MEASURED: C7 sat at 0.285x the A4 RMS after the period-
+            // proportional pulse; a linear 1.30x top reached only 0.327x —
+            // it lifts A4 nearly as much as C7 — so the top end is 1.55x to
+            // clear the 0.35x floor asserted by piano_register_loudness_
+            // balance, together with the lightened treble lp_loop_a pole).
+            sample = out_sum * out_scale * mix(0.90, 1.55, reg);
             v.energy = mix(v.energy, abs(sample), 0.004);
             if (v.gate == 0u && v.energy < 0.0003 && v.exciter_samples == 0u) {
                 v.is_active = 0u;

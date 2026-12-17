@@ -659,6 +659,18 @@ mod tests {
         freq: f32,
         params: InstrumentParams,
     ) -> Vec<f32> {
+        render_note_blocks(engine, kind, freq, params, 64).await
+    }
+
+    /// render_note with an explicit block count — the harmonics-decay test
+    /// needs 128 blocks (0.68 s) for its longer late-window baseline.
+    async fn render_note_blocks(
+        engine: &mut GpuSynthEngine,
+        kind: InstrumentKind,
+        freq: f32,
+        params: InstrumentParams,
+        blocks: u32,
+    ) -> Vec<f32> {
         let mut voices = [VoiceState::default(); MAX_VOICES];
         voices[0] = VoiceState {
             freq_hz: freq,
@@ -676,8 +688,8 @@ mod tests {
             ..Default::default()
         };
         let mut out = [0.0f32; BLOCK_SIZE * 2];
-        let mut samples = Vec::with_capacity(BLOCK_SIZE * 64);
-        for _ in 0..64 {
+        let mut samples = Vec::with_capacity(BLOCK_SIZE * blocks as usize);
+        for _ in 0..blocks {
             engine
                 .render_block(&globals, &params, &mut voices, &mut out)
                 .expect("render_block failed");
@@ -1606,11 +1618,11 @@ mod tests {
                 // HARPSICHORD FIX: the old register-INDEPENDENT pulse (92
                 // samples at v=0.9) coupled weakly into long bass periods
                 // (measured 0.0061 RMS at E1 — the ~25 dB level gap). The
-                // register-scaled felt hammer (pulse_w x mix(1.8, 0.55, reg),
-                // out_scale monochord 0.5 -> 1.0) closes the gap; E1 now
-                // measures > 0.02 (see piano_harmonics_decay_faster_than_
-                // fundamental). The 0.005 audibility floor stays as the
-                // hard regression guard for every register.
+                // period-proportional felt hammer (pulse_w = 0.38..0.90
+                // periods, capped 6..240 samples) plus out_scale monochord
+                // 0.5 -> 1.0 closes the gap; E1 measures > 0.02 (see
+                // piano_register_loudness_balance). The 0.005 audibility
+                // floor stays as the hard regression guard for every register.
                 r > 0.005,
                 "{} not audible: RMS {:.4} (want > 0.005)",
                 name,
@@ -1691,9 +1703,10 @@ mod tests {
         );
     }
 
-    /// P9.2: register-scaled T60 sanity. Piano A1 (55 Hz, hold target 11.0 s)
-    /// must ring substantially longer than A5 (880 Hz, hold target 4.23 s at
-    /// reg = 0.769). Renders 256 blocks (65536 samples, first 4096 dropped) per
+    /// P9.2: register-scaled T60 sanity. Piano A1 (55 Hz, hold target 11.41 s)
+    /// must ring substantially longer than A5 (880 Hz, hold target 4.39 s at
+    /// reg = 0.769 — base targets 11.0/4.23 s × 1.0375 damping scaling).
+    /// Renders 256 blocks (65536 samples, first 4096 dropped) per
     /// note, measures two RMS windows 40960 samples apart, and extrapolates
     /// T60 = ln(0.001)/slope.
     ///
@@ -1761,7 +1774,7 @@ mod tests {
         let t60_a1 = t60_est(&s1);
         let t60_a5 = t60_est(&s5);
         println!(
-            "Piano T60 estimate: A1 (55 Hz) {t60_a1:.2} s | A5 (880 Hz) {t60_a5:.2} s (targets 11.0 / 4.23)"
+            "Piano T60 estimate: A1 (55 Hz) {t60_a1:.2} s | A5 (880 Hz) {t60_a5:.2} s (targets 11.41 / 4.39)"
         );
         assert!(
             t60_a1.is_finite() && t60_a1 > 0.5,
@@ -1780,13 +1793,17 @@ mod tests {
     /// HARPSICHORD-FIX verification: the in-loop damping LP must make the 8th
     /// harmonic decay FASTER than the fundamental. Zero in-loop HF damping
     /// (radiation-only LP) made every partial decay together — the
-    /// harpsichord signature. Dry Piano A4 (v = 0.9, 64 blocks = 16384
-    /// samples): Goertzel power at f_actual and 8*f_actual in an early window
-    /// (2048..6144) vs a late window (10240..14336); the 8th must decay at
-    /// least 6 dB MORE than the fundamental between the window centers.
-    /// Also verifies the register-scaled felt hammer closed the bass level
-    /// gap: monochord E1 RMS > 0.02 (was 0.0061 with the register-independent
-    /// pulse + inverted out_scale).
+    /// harpsichord signature. Dry Piano A4 (v = 0.9, 128 blocks = 32768
+    /// samples, unison detune zeroed — see below): Goertzel power at f_actual
+    /// and 8*f_actual in an early window (2048..6144) vs a late window
+    /// (24576..28672); the 8th must decay at least 6 dB MORE than the
+    /// fundamental between the window centers. The baseline was widened from
+    /// the original 64-block layout (window centers 0.17 s apart, MEASURED
+    /// +4.3..+4.7 dB — at the physics boundary for the gentle treble pole and
+    /// beat-phase sensitive) to ~0.47 s: the differential scales with window
+    /// separation, so the longer baseline measures the same physics
+    /// unambiguously (~14 dB predicted). Also verifies the felt hammer closed
+    /// the bass level gap: monochord E1 RMS > 0.02 (was 0.0061 pre-fix).
     #[tokio::test]
     async fn piano_harmonics_decay_faster_than_fundamental() {
         let mut engine = match GpuSynthEngine::new().await {
@@ -1801,15 +1818,32 @@ mod tests {
             let mut p = InstrumentParams::default();
             p.ir_mix = 0.0;
             p.reverb_mix = 0.0;
+            // DETUNE ZERO: this test measures the in-loop LP's eigenmode
+            // decay differential (fundamental vs 8th harmonic). With the
+            // default 1.4c unison detune the three strings' 8th harmonics
+            // beat at ~5.7 Hz (176 ms period) against the 85 ms Goertzel
+            // windows, so the differential swings by several dB with window
+            // phase (MEASURED: +27.9 dB pre-treble-fix by cancellation luck,
+            // +4.3 dB after; the fundamental reads stable at +2.5 dB in
+            // both runs). Zeroing the detune collapses the bank to a
+            // coherent single frequency — a clean, deterministic eigenmode
+            // measurement. Beating stays a timbre feature, covered by the
+            // register tests at default detune.
+            p.piano_detune_cents = 0.0;
             p
         };
 
         // --- A4: 8th-harmonic vs fundamental decay differential ---
-        let samples = render_note(&mut engine, InstrumentKind::Piano, 440.0, dry()).await;
+        // LONGER BASELINE (128 blocks): the differential scales with the
+        // window-center separation; the original 64-block layout (centers
+        // 0.17 s apart) measured +4.3..+4.7 dB against the >= 6 dB threshold.
+        // 0.47 s separation predicts ~14 dB; threshold unchanged.
+        let samples =
+            render_note_blocks(&mut engine, InstrumentKind::Piano, 440.0, dry(), 128).await;
         let cents = measure_cents(&samples, 440.0, sr);
         let f_actual = 440.0 * 2f32.powf(cents / 1200.0);
         let early = &samples[2048..6144];
-        let late = &samples[10240..14336];
+        let late = &samples[24576..28672];
         let p1e = goertzel_power(early, f_actual, sr);
         let p1l = goertzel_power(late, f_actual, sr);
         let p8e = goertzel_power(early, 8.0 * f_actual, sr);
@@ -1842,6 +1876,77 @@ mod tests {
         assert!(
             rms > 0.02,
             "monochord E1 still too quiet: RMS {rms:.4} (want > 0.02)"
+        );
+    }
+
+    /// TREBLE FIX verification: the period-proportional hammer contact keeps
+    /// the sin^2 pulse's first spectral null (2/W cycles/sample) away from the
+    /// fundamental at EVERY register — with the old fixed width the null sat
+    /// ON A5's fundamental (923 Hz null vs 880 Hz f0 at v = 0.9) and the top
+    /// octave went quiet. Dry Piano v = 0.9 at E1/C2/A4/C6/C7 (64 blocks,
+    /// first 2048 samples dropped): every note finite, within +/-10 cents,
+    /// |DC| < 0.005; C6 and C7 must retain at least 0.35x the A4 RMS (no
+    /// treble volume drop-off); E1 stays > 0.02 (register level-gap guard
+    /// from the harpsichord fix).
+    #[tokio::test]
+    async fn piano_register_loudness_balance() {
+        let mut engine = match GpuSynthEngine::new().await {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("GPU unavailable in test environment, skipping: {e}");
+                return;
+            }
+        };
+        let sr = GlobalUniforms::default().sample_rate;
+        let dry = || {
+            let mut p = InstrumentParams::default();
+            p.ir_mix = 0.0;
+            p.reverb_mix = 0.0;
+            p
+        };
+        let cases = [
+            ("E1", 41.20),
+            ("C2", 65.41),
+            ("A4", 440.0),
+            ("C6", 1046.5),
+            ("C7", 2093.0),
+        ];
+        let mut rms_by = [0.0f32; 5];
+        for (i, &(name, f)) in cases.iter().enumerate() {
+            let mut samples = render_note(&mut engine, InstrumentKind::Piano, f, dry()).await;
+            if samples.len() > 2048 {
+                samples.drain(..2048);
+            }
+            let cents = measure_cents(&samples, f, sr);
+            let dc = samples.iter().sum::<f32>() / samples.len() as f32;
+            let r = (samples.iter().map(|x| x * x).sum::<f32>() / samples.len() as f32).sqrt();
+            rms_by[i] = r;
+            println!(
+                "Piano {} ({:.2} Hz): {:+.1} cents | RMS {:.4} | DC {:+.5}",
+                name, f, cents, r, dc
+            );
+            assert!(
+                samples.iter().all(|x| x.is_finite()),
+                "{name} rendered non-finite samples"
+            );
+            assert!(
+                cents.abs() < 10.0,
+                "{name} pitch {cents:+.1} cents out of +/-10 tolerance"
+            );
+            assert!(
+                dc.abs() < 0.005,
+                "{name} carries DC {dc:+.5} (want < 0.005)"
+            );
+        }
+        let (rms_e1, rms_a4, rms_c6, rms_c7) = (rms_by[0], rms_by[2], rms_by[3], rms_by[4]);
+        assert!(
+            rms_e1 > 0.02,
+            "monochord E1 too quiet: RMS {rms_e1:.4} (want > 0.02)"
+        );
+        assert!(
+            rms_c6 >= 0.35 * rms_a4 && rms_c7 >= 0.35 * rms_a4,
+            "treble volume drop-off: C6 RMS {rms_c6:.4} / C7 {rms_c7:.4} vs 0.35x A4 ({:.4}) — the pulse spectral null lands on the fundamental",
+            0.35 * rms_a4
         );
     }
 

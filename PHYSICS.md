@@ -102,18 +102,25 @@ in-loop HF damping, felt hammer, register level correction):**
   the dispersion coefficient grows with register (thin treble strings carry
   proportionally more bending-stiffness inharmonicity) — stretching upper
   partials sharp: the piano inharmonicity signature.
-- **Felt hammer exciter (harpsichord fix):** replaces the old tone/noise-blend
-  exciter that was 79% full-band white noise at default hardness (feeding every
-  partial equally — bright, clanky, harpsichord-like). Contact pulse width
-  scales with BOTH velocity and register — bass hammers are heavier and stay in
-  contact longer: `pulse_w = mix(380, 96, velocity)·mix(1.8, 0.55, reg)`
-  samples. The bump is a smooth sin² envelope with 15% noise weighted by
-  `piano_hammer_hardness`, lowpassed by 2 cascaded 1-pole stages (states:
-  `phase_sub`/`phase_sup`) with cutoff
-  `fc_ham = clamp(f0·mix(1.6, 11.0, vel·(0.35+0.65·hardness)), 260, 6200)` Hz —
-  a −12 dB/oct felt rolloff that opens with velocity and hardness. The filter
-  runs EVERY sample (not just inside the pulse gate), so its tail rings
-  smoothly into the string instead of cutting off.
+- **Felt hammer exciter (harpsichord + treble fix):** replaces the old
+  tone/noise-blend exciter that was 79% full-band white noise at default
+  hardness (feeding every partial equally — bright, clanky, harpsichord-like).
+  Contact width is PERIOD-PROPORTIONAL (treble fix):
+  `pulse_w = clamp(pa·mix(0.90, 0.38, velocity), 6, 240)` samples — 0.90..0.38
+  string periods across velocity (hard = short, soft = long, Weinreich), capped
+  240 bass / 6 top treble. A sin² (Hann) pulse of width W has its first spectral
+  NULL at 2/W cycles/sample: the earlier fixed width (104 samples at v = 0.9)
+  put that null at 923 Hz — ON A5's 880 Hz fundamental — and the top octave went
+  quiet (MEASURED: A5 0.0071 RMS). Scaling W to the period parks the null at
+  2.2..5.3×f0, never on the fundamental. The bump is a smooth sin² envelope
+  with 15% noise weighted by `piano_hammer_hardness`, lowpassed by 2 cascaded
+  1-pole stages (states: `phase_sub`/`phase_sup`) with cutoff
+  `fc_ham = clamp(f0·mix(1.6, 11.0, vel·(0.35+0.65·hardness)), 260, 10500)` Hz
+  — a −12 dB/oct felt rolloff that opens with velocity and hardness; the upper
+  clamp is 10.5 kHz (raised from 6.2) so C6–C8 fortissimo strikes (fc_ham
+  computes up to ~17 kHz) keep their natural treble ping. The filter runs EVERY
+  sample (not just inside the pulse gate), so its tail rings smoothly into the
+  string instead of cutting off.
 - **P4 Weinreich hammer-string coupling:** while the hammer is still in contact
   after the strike, its inertia loads the string and damps slow (low-partial)
   motion. Contact window `mix(2400, 400, velocity)` samples; extra loop loss
@@ -122,10 +129,13 @@ in-loop HF damping, felt hammer, register level correction):**
 - **In-loop damping LP (harpsichord fix):** register-scaled 1-pole lowpass
   INSIDE each string's feedback loop — applied to the bridge-coupled wave
   before loop gain: `lp_loop_a = clamp((0.06 + piano_string_damping·0.22)·
-  mix(1.4, 0.32, reg), 0.02, 0.38)` (wound bass strings get the stronger
-  pole). Upper partials bleed faster each pass than the fundamental → natural
-  spectral decay (MEASURED at A4: the 8th harmonic decays 27.9 dB faster than
-  the fundamental between early/late windows; the test requires ≥ 6 dB).
+  mix(1.4, 0.20, reg), 0.015, 0.38)` (wound bass strings get the stronger
+  pole; the treble end was lightened 0.32 → 0.20 — treble fix — so C7's
+  fundamental and upper partials keep energy across 700+ loop cycles). Upper
+  partials bleed faster each pass than the fundamental → natural spectral
+  decay (MEASURED at A4, 128-block baseline: the 8th harmonic decays 15.0 dB
+  faster than the fundamental between early/late windows; the test requires
+  ≥ 6 dB).
   `|H_lp(w)| ≤ 1.0` at ALL frequencies (= 1.0 at DC), so
   `t60_loop_gain·|H_lp| < 1.0` everywhere — DC runaway is mathematically
   impossible WITHOUT magnitude compensation (the old in-loop + `lp_comp`
@@ -134,37 +144,46 @@ in-loop HF damping, felt hammer, register level correction):**
   T60 (×(1.15 − 0.45·damping); the damper release branch is untouched). The
   old radiation-only LP (`lp_alpha = mix(1.0, 0.38, reg)`) is GONE — it left
   every partial decaying at the SAME rate (the harpsichord signature).
-- **Register level correction (harpsichord fix):** the old `out_scale` was
-  INVERTED — the monochord bass got 0.5 while the 2-/3-string bridge sums sat
-  at 1.0, putting the bass ~25 dB below treble. Now 1.0 / 0.55 / 0.38
-  (mono / bi / tri — sum-amplitude compensation). Output = plain bridge sum ×
-  `out_scale`, no output filter.
+- **Register level correction + loudness trim (harpsichord + treble fix):**
+  the old `out_scale` was INVERTED — the monochord bass got 0.5 while the
+  2-/3-string bridge sums sat at 1.0, putting the bass ~25 dB below treble.
+  Now 1.0 / 0.55 / 0.38 (mono / bi / tri — sum-amplitude compensation).
+  Output = plain bridge sum × `out_scale` × register loudness trim
+  `mix(0.90, 1.55, reg)` (bass 0.90× .. top register 1.55× — balances perceived
+  loudness across all 88 keys; a linear 1.30× top reached only 0.327× C7/A4,
+  this clears the 0.35× floor asserted by `piano_register_loudness_balance`).
+  No output filter.
 - **T60 law (P9.2):** register-scaled hold T60 (11.0 s bass → 2.2 s treble,
   scaled by `piano_string_damping`); damper release 0.22 s → 0.08 s.
 - Radiation: 2048-tap procedural spruce soundboard IR (5 modal decays tuned to
   ring across the full 43 ms window) in the FX pass.
 
-**Measured baseline (harpsichord fix, dry, v = 0.9, 14336-sample window after
+**Measured baseline (treble fix, dry, v = 0.9, 14336-sample window after
 the 2048-sample exciter drop):**
 
 | Register | Pitch | RMS | DC |
 |---|---|---|---|
-| Monochord E1 (41.20 Hz) | −1.0¢ | 0.0560 | −0.00030 |
-| Bichord C2 (65.41 Hz) | −2.0¢ | 0.0787 | +0.00071 |
-| Trichord A4 (440.0 Hz) | +1.0¢ | 0.0673 | −0.00229 |
-| Trichord A5 (880.0 Hz) | +1.0¢ | 0.0071 | −0.00431 |
+| Monochord E1 (41.20 Hz) | −1.0¢ | 0.0527 | −0.00032 |
+| Bichord C2 (65.41 Hz) | +0.0¢ | 0.0774 | +0.00072 |
+| Trichord A4 (440.0 Hz) | +1.0¢ | 0.0952 | −0.00084 |
+| Trichord A5 (880.0 Hz) | +1.0¢ | 0.0745 | −0.00133 |
+| Trichord C6 (1046.5 Hz) | +1.0¢ | 0.0663 | −0.00141 |
+| Trichord C7 (2093.0 Hz) | +2.0¢ | 0.0367 | −0.00212 |
 
-Spectral decay (A4, `piano_harmonics_decay_faster_than_fundamental`):
-fundamental +2.5 dB vs 8th harmonic (3522 Hz) +30.4 dB — differential
-+27.9 dB (test requires ≥ 6 dB). Release (A4, gate = 0): sustained RMS
-0.0742, deactivated 149 ms after note-off, tail RMS 0.0. T60: A1 8.76 s /
-A5 3.49 s (hold targets 11.41 / 4.39 s at damping 0.25 → ×1.0375; the in-loop
-LP and bridge coupling add loss beyond the fundamental-only T60 law; register
-ordering A1 > 1.8×A5 holds). The register LEVEL GAP is closed: E1 0.0061 →
-0.0560 (9.2×) via the register-scaled pulse width and corrected out_scale.
-A5 note: the post-fix 0.30 s window RMS is fundamental-dominated (above ~2 kHz
-everything dies in < 0.5 s at A5); the pre-fix 0.1136 was harmonic clank —
-flagged for ear verification.
+Register balance (`piano_register_loudness_balance`): C6 = 0.70× A4,
+C7 = 0.385× A4 (floor 0.35× — pre-treble-fix A5 sat at 0.0071, i.e. 0.06×
+A4: the fixed-width pulse's spectral null landed ON the fundamental).
+Spectral decay (A4, `piano_harmonics_decay_faster_than_fundamental`,
+128-block baseline, unison detune zeroed for a clean eigenmode measurement —
+the default 1.4¢ detune beats the 8th harmonics at ~5.7 Hz against the 85 ms
+Goertzel windows): fundamental +4.6 dB vs 8th harmonic (3522 Hz) +19.7 dB —
+differential +15.0 dB (test requires ≥ 6 dB). Release (A4, gate = 0):
+sustained RMS 0.1071, deactivated 133 ms after note-off, tail RMS 0.0. T60:
+A1 8.90 s / A5 1.40 s (hold targets 11.41 / 4.39 s at damping 0.25 →
+×1.0375; the in-loop LP and bridge coupling add loss beyond the fundamental-
+only T60 law; register ordering A1 > 1.8×A5 holds — A5's 1.40 s is partly a
+beat-phase artifact of the two-window estimator against the ~3 Hz unison
+beating). The bass LEVEL GAP stays closed: E1 0.0061 → 0.0527 (8.6×).
 
 **Known approximations:** the hammer is a prescribed exciter, not a two-mass
 contact simulator (Weinreich is modeled through pulse width + contact damping,
@@ -511,9 +530,10 @@ body coloration, not a per-note filter).
   DC < 0.005):** Bowed A4 — fundamental +36.7 dB, harmonics 2–8 +54.2 dB,
   DC −0.00007. Brass A4 — fundamental +52.3 dB, harmonics 2–8 +50.8 dB,
   2nd harmonic +34.8 dB, DC +0.00025.
-- **Piano spectral decay (harpsichord fix):** A4 8th harmonic decays +27.9 dB
-  faster than the fundamental (test requires ≥ 6 dB); register level gap
-  closed — E1 RMS 0.0061 → 0.0560, all registers |DC| < 0.005.
+- **Piano spectral decay + register balance (harpsichord + treble fix):** A4
+  8th harmonic decays +15.0 dB faster than the fundamental (128-block
+  baseline, test requires ≥ 6 dB); C6/C7 hold 0.70×/0.385× of the A4 RMS
+  (floor 0.35×); E1 RMS 0.0061 → 0.0527; all registers |DC| < 0.005.
 - **Brass register stability:** 220–1318 Hz all sustain (late RMS 0.227–
   0.239) with clean f0/2f0 spectra locked at every pitch — no parasitic
   capture, no subharmonic collapse.
@@ -522,7 +542,7 @@ body coloration, not a per-note filter).
   hiss feeding the IR/FDN bus (`brass_release_decays_to_silence`).
 - **FDN max-decay stress (0.98, fully wet):** finite, < 90% tanh saturation.
 - **Multi-timbral:** identical output under different global instrument stamps.
-- **Suite:** 42/42 tests; live probes: 12/12 instruments audible, MIDI chord
+- **Suite:** 43/43 tests; live probes: 12/12 instruments audible, MIDI chord
   injection, 200-voice stress; RT: 0 underruns @ 187.4–187.6 callbacks/s,
   GPU 1.2–2.5 ms/block vs 5.33 ms budget.
 
