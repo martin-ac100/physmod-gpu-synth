@@ -62,9 +62,11 @@ feed DC into the FDN reverb.
 
 **Physical system:** steel strings with bending stiffness (inharmonicity), felt
 hammer strike with velocity-dependent contact, register-split multi-string
-unison (monochord / bichord / trichord), spruce soundboard radiation.
+unison (monochord / bichord / trichord), frequency-dependent string damping
+(upper partials die faster than the fundamental), spruce soundboard radiation.
 
-**Algorithm (P9.3: register-split coupled waveguide bank + dispersion + Weinreich hammer):**
+**Algorithm (P9.3 register-split coupled waveguide bank + harpsichord fix:
+in-loop HF damping, felt hammer, register level correction):**
 
 - **Register split (P9.3):** real grands split the bass into single heavy
   strings, the lower-middle into pairs (bichords), and everything above ~A2
@@ -77,7 +79,7 @@ unison (monochord / bichord / trichord), spruce soundboard radiation.
   bends crossing a boundary stay inside the delay budget; the shared
   `write_pos` is masked per line (`& 2047u` / `& 1023u` / `& 511u`) so every
   line gets one write per sample. String B/C loop state lives in
-  `modal_y1`/`modal_y2` as `[thiran_y_prev, ap1_state, ap2_state, unused]`.
+  `modal_y1`/`modal_y2` as `[thiran_y_prev, ap1_state, ap2_state, in-loop LP state]`.
 - **Weinreich bridge coupling (P9.3):** the strings are passively coupled at
   the bridge by a CONSERVATIVE diffusion term `v_br_k = eps·(d_k − mean(neighbour d_k))`,
   `eps = 0.0003`, subtracted from each string before decay. `SUM(v_br) = 0`
@@ -91,60 +93,85 @@ unison (monochord / bichord / trichord), spruce soundboard radiation.
   — the hammer loads the strings unevenly) produce the coupled-unison beating
   the old synthetic `unison_glow` sines faked.
 - Waveguide per string: Thiran round-trip delay, `period_target = sr/f_k`
-  (per-string detuned frequency), minus compensation for the 2× dispersion
-  all-pass phase delays at f0; period clamped to the sub-line length
+  (per-string detuned frequency), minus phase-delay compensation at f0 for the
+  2× dispersion all-pass AND the in-loop damping LP (`tau_comp` adds
+  `lp_phase_delay(lp_loop_a, w_fund)`); period clamped to the sub-line length
   (2044 / 1020 / 508).
 - **Stiffness dispersion (pitch-scaled, P9.3):** cascaded 2-stage 1st-order
   all-pass `disp_c = piano_stiffness·mix(0.45, 0.85, reg)` (clamped ≤ 0.55) —
   the dispersion coefficient grows with register (thin treble strings carry
   proportionally more bending-stiffness inharmonicity) — stretching upper
   partials sharp: the piano inharmonicity signature.
-- **P4 velocity hammer (Weinreich):** contact pulse width scales inversely with
-  strike velocity: `pulse_w = mix(300, 64, velocity)` samples. Hard blow = short
-  broadband kick (bright spectrum, fast rebound); soft blow = long gentle push
-  (mellow). Pulse is age-gated (contact time is in milliseconds, pitch-
-  independent), sin² envelope (no cut click at the end). Exciter = tone/noise
-  blend weighted by `piano_hammer_hardness`.
+- **Felt hammer exciter (harpsichord fix):** replaces the old tone/noise-blend
+  exciter that was 79% full-band white noise at default hardness (feeding every
+  partial equally — bright, clanky, harpsichord-like). Contact pulse width
+  scales with BOTH velocity and register — bass hammers are heavier and stay in
+  contact longer: `pulse_w = mix(380, 96, velocity)·mix(1.8, 0.55, reg)`
+  samples. The bump is a smooth sin² envelope with 15% noise weighted by
+  `piano_hammer_hardness`, lowpassed by 2 cascaded 1-pole stages (states:
+  `phase_sub`/`phase_sup`) with cutoff
+  `fc_ham = clamp(f0·mix(1.6, 11.0, vel·(0.35+0.65·hardness)), 260, 6200)` Hz —
+  a −12 dB/oct felt rolloff that opens with velocity and hardness. The filter
+  runs EVERY sample (not just inside the pulse gate), so its tail rings
+  smoothly into the string instead of cutting off.
 - **P4 Weinreich hammer-string coupling:** while the hammer is still in contact
   after the strike, its inertia loads the string and damps slow (low-partial)
   motion. Contact window `mix(2400, 400, velocity)` samples; extra loop loss
   `1 − 0.0006·(1−0.8·velocity)·contact_env` — soft strikes lose more low-partial
   energy (mellower decay), hard strikes rebound quickly (brighter).
-- **T60 law + radiation lowpass (P9.3):** register-scaled hold T60 (11.0 s bass
-  → 2.2 s treble; damper release 0.22 s → 0.08 s) as in P9.2. The damper
-  lowpass `lp_alpha = mix(1.0, 0.38, reg)` lives in the RADIATION path ONLY
-  (output 1-pole, pole = 1−lp_alpha): bass radiates pure, treble radiation is
-  mellowed by the soundboard filter. Keeping the LP out of the sustain loop
-  makes the T60 law exact — an in-loop LP would need magnitude compensation
-  (> 1), which over-boosts DC (MEASURED: −0.032 DC at A5, DC loop gain > 1),
-  and the loop stays gain < 1 at ALL frequencies (no DC blocker needed).
+- **In-loop damping LP (harpsichord fix):** register-scaled 1-pole lowpass
+  INSIDE each string's feedback loop — applied to the bridge-coupled wave
+  before loop gain: `lp_loop_a = clamp((0.06 + piano_string_damping·0.22)·
+  mix(1.4, 0.32, reg), 0.02, 0.38)` (wound bass strings get the stronger
+  pole). Upper partials bleed faster each pass than the fundamental → natural
+  spectral decay (MEASURED at A4: the 8th harmonic decays 27.9 dB faster than
+  the fundamental between early/late windows; the test requires ≥ 6 dB).
+  `|H_lp(w)| ≤ 1.0` at ALL frequencies (= 1.0 at DC), so
+  `t60_loop_gain·|H_lp| < 1.0` everywhere — DC runaway is mathematically
+  impossible WITHOUT magnitude compensation (the old in-loop + `lp_comp`
+  design over-boosted DC: MEASURED −0.032 at A5), and no DC blocker is needed
+  either. `piano_string_damping` scales both paths — the LP pole and the hold
+  T60 (×(1.15 − 0.45·damping); the damper release branch is untouched). The
+  old radiation-only LP (`lp_alpha = mix(1.0, 0.38, reg)`) is GONE — it left
+  every partial decaying at the SAME rate (the harpsichord signature).
+- **Register level correction (harpsichord fix):** the old `out_scale` was
+  INVERTED — the monochord bass got 0.5 while the 2-/3-string bridge sums sat
+  at 1.0, putting the bass ~25 dB below treble. Now 1.0 / 0.55 / 0.38
+  (mono / bi / tri — sum-amplitude compensation). Output = plain bridge sum ×
+  `out_scale`, no output filter.
+- **T60 law (P9.2):** register-scaled hold T60 (11.0 s bass → 2.2 s treble,
+  scaled by `piano_string_damping`); damper release 0.22 s → 0.08 s.
 - Radiation: 2048-tap procedural spruce soundboard IR (5 modal decays tuned to
   ring across the full 43 ms window) in the FX pass.
 
-**Measured baseline (P9.3, dry, v = 0.9, 14336-sample window after the 2048-sample exciter drop):**
+**Measured baseline (harpsichord fix, dry, v = 0.9, 14336-sample window after
+the 2048-sample exciter drop):**
 
 | Register | Pitch | RMS | DC |
 |---|---|---|---|
-| Monochord E1 (41.20 Hz) | −1.0¢ | 0.0061 | +0.00001 |
-| Bichord C2 (65.41 Hz) | +3.0¢ | 0.0318 | +0.00005 |
-| Trichord A4 (440.0 Hz) | +1.0¢ | 0.1240 | −0.00025 |
-| Trichord A5 (880.0 Hz) | +1.0¢ | 0.1136 | +0.00086 |
+| Monochord E1 (41.20 Hz) | −1.0¢ | 0.0560 | −0.00030 |
+| Bichord C2 (65.41 Hz) | −2.0¢ | 0.0787 | +0.00071 |
+| Trichord A4 (440.0 Hz) | +1.0¢ | 0.0673 | −0.00229 |
+| Trichord A5 (880.0 Hz) | +1.0¢ | 0.0071 | −0.00431 |
 
-Release (A4, gate = 0): deactivated 133 ms after note-off, tail RMS 0.0.
-T60: A1 11.24 s (target 11.0 — P9.2 measured 6.37), A5 2.60 s (target 4.23 —
-P9.2 measured 1.78; the two-window estimator now reads through the coupled
-strings' beating envelope). Known register LEVEL GAP: the bass monochord sits
-~25 dB below treble — the register-INDEPENDENT hammer pulse (92 samples at
-v = 0.9) couples weakly into long-period bass modes (E1: 0.08 of a 1162-sample
-period vs ~1 full cycle at A4). Proposed fix: register-scaled pulse width /
-strike energy (bass hammers are larger and contact longer) — deferred.
+Spectral decay (A4, `piano_harmonics_decay_faster_than_fundamental`):
+fundamental +2.5 dB vs 8th harmonic (3522 Hz) +30.4 dB — differential
++27.9 dB (test requires ≥ 6 dB). Release (A4, gate = 0): sustained RMS
+0.0742, deactivated 149 ms after note-off, tail RMS 0.0. T60: A1 8.76 s /
+A5 3.49 s (hold targets 11.41 / 4.39 s at damping 0.25 → ×1.0375; the in-loop
+LP and bridge coupling add loss beyond the fundamental-only T60 law; register
+ordering A1 > 1.8×A5 holds). The register LEVEL GAP is closed: E1 0.0061 →
+0.0560 (9.2×) via the register-scaled pulse width and corrected out_scale.
+A5 note: the post-fix 0.30 s window RMS is fundamental-dominated (above ~2 kHz
+everything dies in < 0.5 s at A5); the pre-fix 0.1136 was harmonic clank —
+flagged for ear verification.
 
 **Known approximations:** the hammer is a prescribed exciter, not a two-mass
 contact simulator (Weinreich is modeled through pulse width + contact damping,
-not integrated contact dynamics); the radiation lowpass is a voicing filter,
-not a measured soundboard transfer function; the bass exciter-coupling gap is
-uncorrected; the coupling coefficient eps = 0.0003 is a first-principles guess
-(conservative by construction, so it cannot destabilize the bank).
+not integrated contact dynamics); the in-loop LP is a voicing pole, not a
+measured string-loss curve; the coupling coefficient eps = 0.0003 is a
+first-principles guess (conservative by construction, so it cannot destabilize
+the bank).
 
 ## 2. Electric Guitar (`instrument == 1`)
 
@@ -478,12 +505,15 @@ body coloration, not a per-note filter).
 
 ## Measured verification results (latest run)
 
-- **Pitch (dry, ±25¢ threshold):** Piano 0.0¢, Guitar 0.0¢, Bowed +1.0¢,
+- **Pitch (dry, ±25¢ threshold):** Piano −2.0..+1.0¢, Guitar 0.0¢, Bowed +1.0¢,
   Brass +4.0¢, Brass C6 +3.0¢, Clarinet +4¢, Flute −18¢, Harp 0.0¢ — all pass.
 - **Spectral purity (thresholds: fundamental > 15 dB, 2nd harmonic > 3 dB,
   DC < 0.005):** Bowed A4 — fundamental +36.7 dB, harmonics 2–8 +54.2 dB,
   DC −0.00007. Brass A4 — fundamental +52.3 dB, harmonics 2–8 +50.8 dB,
   2nd harmonic +34.8 dB, DC +0.00025.
+- **Piano spectral decay (harpsichord fix):** A4 8th harmonic decays +27.9 dB
+  faster than the fundamental (test requires ≥ 6 dB); register level gap
+  closed — E1 RMS 0.0061 → 0.0560, all registers |DC| < 0.005.
 - **Brass register stability:** 220–1318 Hz all sustain (late RMS 0.227–
   0.239) with clean f0/2f0 spectra locked at every pitch — no parasitic
   capture, no subharmonic collapse.
@@ -492,23 +522,22 @@ body coloration, not a per-note filter).
   hiss feeding the IR/FDN bus (`brass_release_decays_to_silence`).
 - **FDN max-decay stress (0.98, fully wet):** finite, < 90% tanh saturation.
 - **Multi-timbral:** identical output under different global instrument stamps.
-- **Suite:** 30/30 tests; live probes: 12/12 instruments audible, MIDI chord
-  injection, 200-voice stress; RT: 0 underruns @ 187.5 blocks/s, GPU
-  0.8–1.7 ms/block vs 5.33 ms budget.
+- **Suite:** 42/42 tests; live probes: 12/12 instruments audible, MIDI chord
+  injection, 200-voice stress; RT: 0 underruns @ 187.4–187.6 callbacks/s,
+  GPU 1.2–2.5 ms/block vs 5.33 ms budget.
 
 ## Known simplifications / evaluation notes
 
-1. **Piano unison** uses synthetic detuned sines gated by string energy, not 3
-   physically coupled strings.
+1. **Piano** strings are physically coupled waveguides (P9.3) driven by a
+   prescribed felt-hammer exciter — not a two-mass contact simulator (see §1
+   known approximations).
 2. **FX bus follows the global instrument** (IR choice, Leslie gate) even though
    voice physics are per-voice multi-timbral — ringing voices keep their
    timbre but the FX bus switches with the selector.
 3. **Flute −18¢** — jet limit-cycle pull; within tolerance, not corrected.
-4. **Per-cycle decay scaling** — waveguide decay multipliers apply once per
-   loop cycle, so decay rate per second scales with f0 (T60 ∝ 1/f0): treble
-   dies faster than bass, which is physical but more extreme than real
-   instruments at the keyboard extremes. T60-normalized decay (`decay =
-   0.001^(period_samples/(t60·sr))` with a per-register T60 target) is the
-   planned refinement.
-5. IRs are procedural; real WAV-file IR loading is not implemented.
-6. Repo is not under git — no version history attached.
+4. **Per-cycle decay scaling** — waveguide decay applies once per loop cycle,
+   so decay rate per second scales with f0; the P9.2 T60 normalization
+   (`t60_loop_gain`, per-register T60 targets) sets the decay TIME, and the
+   piano's in-loop LP (§1) adds frequency-dependent damping on top.
+5. IRs default to procedural; real .wav IR loading is implemented (P9.1)
+   with procedural fallback.

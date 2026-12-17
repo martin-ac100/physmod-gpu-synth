@@ -365,6 +365,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // — the hammer does not load all strings identically) reproduce the
             // coupled-unison beating the old synthetic unison_glow sines faked.
             // P9.2: per-voice micro-detune + strike pitch-stretch still feed the period.
+            // HARPSICHORD FIX (post-P9.3): three corrections — (1) the register
+            // out_scale was inverted (bass 0.5 / treble 1.0 -> now 1.0 / 0.55 /
+            // 0.38), (2) the damper LP moved BACK INSIDE each string's loop as
+            // a gentle register-scaled pole (upper partials now decay faster
+            // than the fundamental — no DC runaway by construction), (3) the
+            // 79%-white-noise exciter replaced by a velocity+register-scaled
+            // 2-pole felt hammer. See piano_harmonics_decay_faster_than_fundamental.
             let v_detune = voice_micro_detune(v_idx);
             let stretch = strike_pitch_stretch(v.velocity, v.age_samples, sr);
             let freq_eff = base_freq * v_detune * stretch;
@@ -393,24 +400,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // up the keyboard).
             let reg = clamp((log2(base_freq) - 5.78) / 5.2, 0.0, 1.0);
             let disp_c = clamp(params.piano_stiffness * mix(0.45, 0.85, reg), 0.0, 0.55);
-            // P9.3 register-scaled RADIATION lowpass: lp_alpha = mix(1.0, 0.38,
-            // reg) is the output-path 1-pole passthrough weight (pole = 1 -
-            // lp_alpha). The damper LP sits in the RADIATION path ONLY, not the
-            // sustain loop: bass lp_alpha = 1.0 -> pure passthrough; treble
-            // lp_alpha = 0.38 -> the soundboard filter mellows the radiated
-            // spectrum (pole 0.62, up to -12 dB at Nyquist). Keeping it OUT of
-            // the loop is what makes the T60 law exact: an in-loop LP would
-            // need magnitude compensation (lp_comp > 1), which over-boosts DC
-            // (MEASURED: -0.032 DC at A5 — the DC loop gain exceeded 1 and DC
-            // grew exponentially), and the loop stays gain < 1 at ALL
-            // frequencies (no DC blocker needed).
-            let lp_alpha = mix(1.0, 0.38, reg);
+            // HARPSICHORD FIX 2: frequency-dependent 1-pole damping BACK
+            // INSIDE each string's feedback loop. The radiation-only LP left
+            // every partial decaying at the SAME rate (zero in-loop HF
+            // damping) — the harpsichord signature. lp_loop_a is the LOOP POLE
+            // (feedback weight of mix(x, prev, a)): wound bass strings get a
+            // stronger pole (mix(1.4, 0.32, reg)), treble a gentle one, and
+            // piano_string_damping scales both paths. |H_lp(w)| <= 1.0 at ALL
+            // frequencies (= 1.0 at DC), so t60_loop_gain * |H_lp(w)| < 1.0
+            // everywhere — DC runaway is mathematically impossible WITHOUT any
+            // magnitude compensation (the old in-loop + lp_comp design
+            // over-boosted DC: MEASURED -0.032 at A5). Upper partials
+            // (5*f0..20*f0) bleed faster than the fundamental -> natural
+            // spectral decay (verified by piano_harmonics_decay_faster_than_fundamental).
+            let lp_loop_a = clamp((0.06 + params.piano_string_damping * 0.22) * mix(1.4, 0.32, reg), 0.02, 0.38);
             // Pitch compensation: subtract the phase delay (samples) of the
-            // in-loop filters — the 2x dispersion all-pass — at the fundamental.
-            // The fractional delay itself is neutral (Thiran delay equals its
-            // own frac), so only these need subtracting. (The radiation LP is
-            // NOT in the loop — no phase term for it here.)
-            let tau_comp = 2.0 * ap_phase_delay(disp_c, w_fund);
+            // in-loop filters — the 2x dispersion all-pass AND the in-loop
+            // damping LP — at the fundamental, so pitch stays within a few
+            // cents. lp_phase_delay uses the same pole convention as
+            // lp_loop_a: H(z) = (1 - a)/(1 - a z^-1).
+            let tau_comp = 2.0 * ap_phase_delay(disp_c, w_fund) + lp_phase_delay(lp_loop_a, w_fund);
             // Per-string periods: unison detune around the nominal (trichord
             // keeps the middle string at nominal; bichord splits symmetrically),
             // each clamped to its own sub-line length.
@@ -426,27 +435,34 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (v.exciter_samples > 0u) {
                 v.exciter_samples -= 1u;
             }
-            // P4 velocity hammer (Weinreich): the hammer contact pulse width
-            // scales inversely with strike velocity — a hard blow is a SHORT
-            // broadband kick (bright spectrum, fast rebound); a soft blow is a
-            // LONG gentle push (mellow spectrum). Contact time is pitch-
-            // independent (milliseconds), so the pulse is age-gated, not
-            // period-gated. The sin^2 envelope ramps to zero at both ends —
-            // the old raw-sine exciter cut abruptly at exciter_samples == 0
-            // and clicked.
-            var exciter = 0.0;
-            let pulse_w = mix(300.0, 64.0, v.velocity);
+            // HARPSICHORD FIX 3: velocity- AND register-scaled 2-pole FELT
+            // hammer — replaces the unfiltered white-noise exciter (79% of the
+            // old kick was full-band noise at default hardness, feeding every
+            // partial equally: bright, clanky, harpsichord-like). Contact
+            // pulse width now scales with BOTH velocity (hard = short, soft =
+            // long, Weinreich) AND register (bass hammers are heavier and
+            // stay in contact longer: mix(1.8, 0.55, reg)). The impulse is a
+            // smooth sin^2 felt bump with only 15% noise, lowpassed by 2
+            // cascaded 1-pole stages (states: phase_sub / phase_sup — legacy
+            // unison fields, unused by Piano) whose cutoff opens with velocity
+            // and hammer hardness -> a -12 dB/oct felt rolloff. The filter
+            // runs EVERY sample (not just inside the pulse gate) so its tail
+            // rings smoothly into the string instead of cutting off.
+            var felt_raw = 0.0;
+            let pulse_w = mix(380.0, 96.0, v.velocity) * mix(1.8, 0.55, reg);
             let t_p = f32(v.age_samples) / pulse_w;
             if (t_p < 1.0) {
                 let rnd = next_rand(v.rng_state);
                 v.rng_state = rnd.state;
                 let s = sin(TWO_PI * 0.5 * t_p);
                 let env = s * s;
-                let tone = sin(TWO_PI * v.phase_main);
-                let bright = 0.40 + 0.60 * params.piano_hammer_hardness;
-                exciter = (tone * (1.0 - bright * 0.6) + rnd.value * bright) * env * v.velocity * 0.60;
+                felt_raw = (0.85 * env + 0.15 * rnd.value * env * params.piano_hammer_hardness) * v.velocity * 0.85;
             }
-            v.phase_main = fract(v.phase_main + base_freq * inv_sr);
+            let fc_ham = clamp(base_freq * mix(1.6, 11.0, v.velocity * (0.35 + 0.65 * params.piano_hammer_hardness)), 260.0, 6200.0);
+            let a_ham = exp(-TWO_PI * fc_ham * inv_sr);
+            v.phase_sub = mix(felt_raw, v.phase_sub, a_ham);
+            v.phase_sup = mix(v.phase_sub, v.phase_sup, a_ham);
+            let exciter = v.phase_sup;
 
             // P4: Weinreich hammer-string coupling. While the hammer is still
             // in contact with the string after the strike, its inertia loads
@@ -460,7 +476,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // P9.2 register-scaled T60: reg maps 55 Hz -> 0 .. ~2 kHz -> 1
             // (log2(55) = 5.78, span 5.2 octaves). Bass strings ring up to 11 s,
             // treble settles to 2.2 s; the damper release is 0.22 s -> 0.08 s.
-            let t60 = select(mix(0.22, 0.08, reg), mix(11.0, 2.2, reg), v.gate == 1u);
+            // HARPSICHORD FIX wiring: piano_string_damping scales the HOLD
+            // (1.15x at damping = 0 -> 0.70x at damping = 1) AND strengthens
+            // the in-loop LP pole (lp_loop_a above) — one control, two
+            // physical paths (damper felt load + string internal loss). The
+            // release branch is untouched.
+            let t60_hold = mix(11.0, 2.2, reg) * (1.15 - params.piano_string_damping * 0.45);
+            let t60 = select(mix(0.22, 0.08, reg), t60_hold, v.gate == 1u);
             // P9.3 bridge coupling coefficient (Weinreich): fractional energy
             // exchange each string has with its unison neighbours. CONSERVATIVE
             // diffusion form — v_br_k = eps * (d_k - mean(neighbours)) — so
@@ -481,7 +503,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let ap1a = allpass_1(rd_a.value, disp_c, v.ap_state1);
             let ap2a = allpass_1(ap1a.value, disp_c, v.ap_state2);
             let d_a = ap2a.value;
-            // String B loop state: modal_y1 = [thiran_y_prev, ap1_state, ap2_state, unused].
+            // String B loop state: modal_y1 = [thiran_y_prev, ap1_state, ap2_state,
+            // in-loop LP state (lp_b)].
             var d_b = 0.0;
             var rd_b_y = 0.0;
             var ap1b_s = 0.0;
@@ -495,7 +518,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 ap1b_s = ap1b.state;
                 ap2b_s = ap2b.state;
             }
-            // String C loop state: modal_y2 = [thiran_y_prev, ap1_state, ap2_state, unused].
+            // String C loop state: modal_y2 = [thiran_y_prev, ap1_state, ap2_state,
+            // in-loop LP state (lp_c)].
             var d_c = 0.0;
             var rd_c_y = 0.0;
             var ap1c_s = 0.0;
@@ -519,43 +543,57 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let mean_ab = (d_a + d_b) * 0.5;
 
             // --- String A write (all registers) ---
+            // HARPSICHORD FIX 2: the bridge-coupled wave is lowpassed by the
+            // register-scaled in-loop pole BEFORE it re-enters the line (HF
+            // partials bleed faster each pass than the fundamental). State in
+            // v.lp_state — repurposed from the old output radiation LP.
             let v_br_a = select(eps * (d_a - mean_bc), 0.0, mono);
-            let next_a = (d_a - v_br_a) * (t60_loop_gain(t60, pa, sr) * weinreich) + exciter;
+            let lp_a = mix(d_a - v_br_a, v.lp_state, lp_loop_a);
+            let next_a = lp_a * (t60_loop_gain(t60, pa, sr) * weinreich) + exciter;
             delay_lines[dl_base + (v.write_pos & mask)] = next_a;
+            v.lp_state = lp_a;
             v.fd_y_prev = rd_a.y_prev;
             v.ap_state1 = ap1a.state;
             v.ap_state2 = ap2a.state;
 
             // --- String B write (bichord/trichord) ---
+            // In-loop LP state: modal_y1.w (was unused).
             var next_b = 0.0;
             if (!mono) {
                 let v_br_b = eps * (d_b - mean_ac);
-                next_b = (d_b - v_br_b) * (t60_loop_gain(t60, pb, sr) * weinreich) + exciter * strike_b;
+                let lp_b = mix(d_b - v_br_b, v.modal_y1.w, lp_loop_a);
+                next_b = lp_b * (t60_loop_gain(t60, pb, sr) * weinreich) + exciter * strike_b;
                 delay_lines[dl_base + off_b + (v.write_pos & mask)] = next_b;
-                v.modal_y1 = vec4(rd_b_y, ap1b_s, ap2b_s, 0.0);
+                v.modal_y1 = vec4(rd_b_y, ap1b_s, ap2b_s, lp_b);
             }
 
             // --- String C write (trichord only) ---
+            // In-loop LP state: modal_y2.w (was unused).
             var next_c = 0.0;
             if (tri) {
                 let v_br_c = eps * (d_c - mean_ab);
-                next_c = (d_c - v_br_c) * (t60_loop_gain(t60, pc, sr) * weinreich) + exciter * strike_c;
+                let lp_c = mix(d_c - v_br_c, v.modal_y2.w, lp_loop_a);
+                next_c = lp_c * (t60_loop_gain(t60, pc, sr) * weinreich) + exciter * strike_c;
                 delay_lines[dl_base + off_c + (v.write_pos & mask)] = next_c;
-                v.modal_y2 = vec4(rd_c_y, ap1c_s, ap2c_s, 0.0);
+                v.modal_y2 = vec4(rd_c_y, ap1c_s, ap2c_s, lp_c);
             }
 
             v.write_pos = (v.write_pos + 1u) & DELAY_MASK;
 
-            // Bridge sum output, level-compensated per register so perceived
-            // loudness stays register-invariant (old single-loop model = 1.0),
-            // radiated through the register-scaled output lowpass (P9.3:
-            // lp_alpha = mix(1.0, 0.38, reg) — bass pure, treble mellow).
+            // Bridge sum output. HARPSICHORD FIX 1: the register level
+            // compensation was INVERTED — the old select(1.0, select(0.34,
+            // 0.5, tri), mono) handed the MONOCHORD bass 0.5 (WGSL select
+            // takes the true-branch when the condition holds) and left the
+            // 2-/3-string bridge sums at 1.0: the bass sat ~25 dB down while
+            // the treble summed three strings unscaled. Now: 1.0 for 1 string,
+            // 0.55 for 2, 0.38 for 3 (sum-amplitude compensation). The output
+            // radiation LP is GONE — damping lives in the loop now
+            // (lp_loop_a), so the output is the plain bridge sum.
             var out_sum = next_a;
             if (!mono) { out_sum += next_b; }
             if (tri) { out_sum += next_c; }
-            let out_scale = select(1.0, select(0.34, 0.5, tri), mono);
-            sample = mix(v.lp_state, out_sum * out_scale, lp_alpha);
-            v.lp_state = sample;
+            let out_scale = select(select(0.55, 0.38, tri), 1.0, mono);
+            sample = out_sum * out_scale;
             v.energy = mix(v.energy, abs(sample), 0.004);
             if (v.gate == 0u && v.energy < 0.0003 && v.exciter_samples == 0u) {
                 v.is_active = 0u;

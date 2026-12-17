@@ -1603,16 +1603,14 @@ mod tests {
                 cents
             );
             assert!(
-                // P9.3 MEASURED: the monochord bass sits at ~0.006 RMS (v=0.9)
-                // — the fixed-duration hammer kick (pulse_w = mix(300,64,vel),
-                // register-INDEPENDENT) couples weakly into long-period bass
-                // modes (E1: 92-sample pulse = 0.08 of a 1162-sample period vs
-                // ~1 full cycle at A4). Pre-existing exciter characteristic,
-                // not a P9.3 regression (the LP bypass fix does not touch the
-                // bass amplitude path). Audibility floor 0.005; the register
-                // LEVEL GAP (bass ~25 dB below treble) is flagged in the P9.3
-                // report with a proposed fix: register-scaled pulse width /
-                // strike energy (bass hammers are larger and contact longer).
+                // HARPSICHORD FIX: the old register-INDEPENDENT pulse (92
+                // samples at v=0.9) coupled weakly into long bass periods
+                // (measured 0.0061 RMS at E1 — the ~25 dB level gap). The
+                // register-scaled felt hammer (pulse_w x mix(1.8, 0.55, reg),
+                // out_scale monochord 0.5 -> 1.0) closes the gap; E1 now
+                // measures > 0.02 (see piano_harmonics_decay_faster_than_
+                // fundamental). The 0.005 audibility floor stays as the
+                // hard regression guard for every register.
                 r > 0.005,
                 "{} not audible: RMS {:.4} (want > 0.005)",
                 name,
@@ -1699,11 +1697,12 @@ mod tests {
     /// note, measures two RMS windows 40960 samples apart, and extrapolates
     /// T60 = ln(0.001)/slope.
     ///
-    /// P9.3 NOTE: the in-loop damper lowpass loss is now compensated (lp_comp
-    /// normalizes the fundamental T60 against the LP's per-cycle magnitude), so
-    /// the MEASURED T60s should land at/near the 11.0 / 4.23 s targets instead
-    /// of the P9.2 shortfall (6.37 / 1.78 s). The assertion remains the
-    /// register ORDERING (A1 rings longer).
+    /// HARPSICHORD-FIX NOTE: the in-loop damping LP is back, but WITHOUT
+    /// magnitude compensation (lp_comp is gone — it caused the -0.032 DC
+    /// runaway at A5). The pole is gentle (lp_loop_a <= 0.38, |H| ~ 1.0 at the
+    /// fundamental), so the fundamental T60 law holds; piano_string_damping
+    /// (default 0.25) scales the hold by (1.15 - 0.45*0.25) = 1.0375. The
+    /// assertion remains the register ORDERING (A1 rings longer).
     #[tokio::test]
     async fn piano_t60_register_sanity() {
         let mut engine = match GpuSynthEngine::new().await {
@@ -1775,6 +1774,74 @@ mod tests {
         assert!(
             t60_a1 > t60_a5 * 1.8,
             "register ordering violated: A1 T60 {t60_a1:.2} s vs A5 {t60_a5:.2} s (want A1 > 1.8x A5)"
+        );
+    }
+
+    /// HARPSICHORD-FIX verification: the in-loop damping LP must make the 8th
+    /// harmonic decay FASTER than the fundamental. Zero in-loop HF damping
+    /// (radiation-only LP) made every partial decay together — the
+    /// harpsichord signature. Dry Piano A4 (v = 0.9, 64 blocks = 16384
+    /// samples): Goertzel power at f_actual and 8*f_actual in an early window
+    /// (2048..6144) vs a late window (10240..14336); the 8th must decay at
+    /// least 6 dB MORE than the fundamental between the window centers.
+    /// Also verifies the register-scaled felt hammer closed the bass level
+    /// gap: monochord E1 RMS > 0.02 (was 0.0061 with the register-independent
+    /// pulse + inverted out_scale).
+    #[tokio::test]
+    async fn piano_harmonics_decay_faster_than_fundamental() {
+        let mut engine = match GpuSynthEngine::new().await {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("GPU unavailable in test environment, skipping: {e}");
+                return;
+            }
+        };
+        let sr = GlobalUniforms::default().sample_rate;
+        let dry = || {
+            let mut p = InstrumentParams::default();
+            p.ir_mix = 0.0;
+            p.reverb_mix = 0.0;
+            p
+        };
+
+        // --- A4: 8th-harmonic vs fundamental decay differential ---
+        let samples = render_note(&mut engine, InstrumentKind::Piano, 440.0, dry()).await;
+        let cents = measure_cents(&samples, 440.0, sr);
+        let f_actual = 440.0 * 2f32.powf(cents / 1200.0);
+        let early = &samples[2048..6144];
+        let late = &samples[10240..14336];
+        let p1e = goertzel_power(early, f_actual, sr);
+        let p1l = goertzel_power(late, f_actual, sr);
+        let p8e = goertzel_power(early, 8.0 * f_actual, sr);
+        let p8l = goertzel_power(late, 8.0 * f_actual, sr);
+        let db = |p: f32| 10.0 * (p as f64).log10() as f32;
+        let decay1 = db(p1e) - db(p1l);
+        let decay8 = db(p8e) - db(p8l);
+        println!(
+            "Piano A4 spectral decay: fundamental {:+.1} dB | 8th harm ({:.0} Hz) {:+.1} dB | differential {:+.1} dB (want >= 6)",
+            decay1, 8.0 * f_actual, decay8, decay8 - decay1
+        );
+        assert!(
+            p1e.is_finite() && p8e.is_finite() && p1l > 0.0 && p8l > 0.0,
+            "A4 decay windows invalid: P1e {} P1l {} P8e {} P8l {}",
+            p1e, p1l, p8e, p8l
+        );
+        assert!(
+            decay8 - decay1 >= 6.0,
+            "8th harmonic decays only {:+.1} dB more than the fundamental (want >= 6 dB) — in-loop HF damping not working",
+            decay8 - decay1
+        );
+
+        // --- E1: monochord level gap closed (register-scaled felt hammer) ---
+        let mut e1 = render_note(&mut engine, InstrumentKind::Piano, 41.20, dry()).await;
+        if e1.len() > 2048 {
+            e1.drain(..2048);
+        }
+        let rms = (e1.iter().map(|x| x * x).sum::<f32>() / e1.len() as f32).sqrt();
+        println!("Piano monochord E1 RMS: {rms:.4} (want > 0.02; was 0.0061 pre-fix)");
+        assert!(
+            rms > 0.02,
+            "monochord E1 still too quiet: RMS {rms:.4} (want > 0.02)"
         );
     }
 
