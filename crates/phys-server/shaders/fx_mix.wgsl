@@ -161,6 +161,7 @@ struct FxState {
 @group(0) @binding(5) var<storage, read_write> fx_state: FxState;
 @group(0) @binding(6) var<storage, read_write> stereo_out: array<f32>; // [block_size * 2]
 @group(0) @binding(7) var<storage, read_write> fdn_lines: array<f32>;  // [8 * FDN_LEN] FDN feedback delay lines
+@group(0) @binding(8) var<storage, read_write> symp_bus: array<f32>; // [256] sympathetic resonance bus
 
 // Workgroup-shared per-sample temporaries (14 KB total — under the 16 KB
 // Vulkan minimum guarantee).
@@ -216,6 +217,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dry = vec2<f32>(dry_l, dry_r);
     fx_history[wpos & FX_RING_MASK] = dry; // consumed by FUTURE blocks
     dry_tmp[s] = dry;
+
+    // Sympathetic resonance bus: this block's mono dry mix (clamped stereo
+    // sum), one slot per sample thread — each thread writes ONLY its own
+    // slot. Consumed by pass 1 (phys_synth) on the NEXT block: a natural
+    // 5.33 ms soundboard propagation delay with zero intra-dispatch races
+    // (write and read live in different dispatches). Piano + Harp strings
+    // add bus * 0.0018 per sample while held or sustain-pedaled.
+    symp_bus[s] = clamp(0.5 * (dry.x + dry.y), -1.0, 1.0);
 
     // FDN delayed reads — all land in previous-block slots (delays > block), so
     // they are stable storage entries, not this dispatch's pending writes.

@@ -151,6 +151,7 @@ struct VoiceState {
 @group(0) @binding(2) var<storage, read_write> voices: array<VoiceState, 256>;
 @group(0) @binding(3) var<storage, read_write> delay_lines: array<f32>; // [256 * 2048]
 @group(0) @binding(4) var<storage, read_write> voice_out: array<f32>;   // [256 * block_size]
+@group(0) @binding(5) var<storage, read> symp_bus: array<f32>; // [block_size] previous-block mono dry mix
 
 // xorshift RNG: state passed by value, returned via struct (naga 23.1's
 // SPIR-V backend panics on ptr<function> writeback across function boundaries).
@@ -578,8 +579,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // --- Passive bridge coupling drain (shared by all strings) ---
             let v_br = eps_br * (lp_a + lp_b + lp_c);
 
+            // --- Sympathetic resonance bus (zero-race, previous block) ---
+            // fx_mix phase 1 wrote the PREVIOUS block's mono dry mix into
+            // symp_bus; pass 1 reads it here — a natural 5.33 ms soundboard
+            // propagation delay. Zero intra-dispatch races: the write (fx,
+            // one thread per sample, own slot only) and the read (voice
+            // threads) live in different dispatches. Held or sustain-pedaled
+            // strings pick up bus * 0.0018 per sample — strictly passive
+            // forcing (per-block loop gain << 1, no runaway; tested by
+            // piano_sympathetic_resonance_stable).
+            let symp = select(0.0, symp_bus[i] * 0.0018, (v.gate == 1u || globals.sustain_pedal == 1u) && v.age_samples > 256u);
+
             // --- String A write (all registers) ---
-            let next_a = (lp_a - v_br) * (t60_loop_gain(t60, pa, sr) * weinreich) + exciter;
+            let next_a = (lp_a - v_br) * (t60_loop_gain(t60, pa, sr) * weinreich) + exciter + symp;
             delay_lines[dl_base + (v.write_pos & mask)] = next_a;
             v.lp_state = lp_a;
             v.fd_y_prev = rd_a.y_prev;
@@ -589,7 +601,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // --- String B write (bichord/trichord) ---
             var next_b = 0.0;
             if (!mono) {
-                next_b = (lp_b - v_br) * (t60_loop_gain(t60, pb, sr) * weinreich) + exciter * strike_b;
+                next_b = (lp_b - v_br) * (t60_loop_gain(t60, pb, sr) * weinreich) + exciter * strike_b + symp;
                 delay_lines[dl_base + off_b + (v.write_pos & mask)] = next_b;
                 v.modal_y1 = vec4(rd_b_y, ap1b_s, ap2b_s, lp_b);
             }
@@ -597,7 +609,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // --- String C write (trichord only) ---
             var next_c = 0.0;
             if (tri) {
-                next_c = (lp_c - v_br) * (t60_loop_gain(t60, pc, sr) * weinreich) + exciter * strike_c;
+                next_c = (lp_c - v_br) * (t60_loop_gain(t60, pc, sr) * weinreich) + exciter * strike_c + symp;
                 delay_lines[dl_base + off_c + (v.write_pos & mask)] = next_c;
                 v.modal_y2 = vec4(rd_c_y, ap1c_s, ap2c_s, lp_c);
             }
@@ -1478,7 +1490,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let t60 = select(0.18, mix(9.0, 2.4, reg), v.gate == 1u);
             let decay = t60_loop_gain(t60, period, sr);
             v.lp_state = mix(delayed, v.lp_state, lp_alpha);
-            let next_val = (v.lp_state * decay) + (exciter - pluck_tap * 0.25 * f32(v.exciter_samples > 0u));
+            // Sympathetic resonance bus — same zero-race previous-block dry
+            // mix as the Piano branch (5.33 ms soundboard delay): held or
+            // sustain-pedaled harp strings pick up bus * 0.0018 per sample.
+            let symp = select(0.0, symp_bus[i] * 0.0018, (v.gate == 1u || globals.sustain_pedal == 1u) && v.age_samples > 256u);
+            let next_val = (v.lp_state * decay) + (exciter - pluck_tap * 0.25 * f32(v.exciter_samples > 0u)) + symp;
 
             delay_lines[dl_base + v.write_pos] = next_val;
             v.write_pos = (v.write_pos + 1u) & DELAY_MASK;

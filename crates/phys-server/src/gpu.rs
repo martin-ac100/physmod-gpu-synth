@@ -45,6 +45,11 @@ pub struct GpuSynthEngine {
     fx_state_buf: wgpu::Buffer,
     #[allow(dead_code)]
     fdn_lines_buf: wgpu::Buffer,
+    /// Sympathetic resonance bus: fx_mix phase 1 writes this block's mono dry
+    /// mix (one slot per sample); pass 1 reads the PREVIOUS block's (5.33 ms
+    /// soundboard propagation delay, zero intra-dispatch races).
+    #[allow(dead_code)]
+    symp_bus_buf: wgpu::Buffer,
     stereo_out_buf: wgpu::Buffer,
     readback_buf: wgpu::Buffer,
     /// Wall-clock time of the most recent render_block (submit + GPU + readback).
@@ -160,6 +165,12 @@ impl GpuSynthEngine {
             usage: storage | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let symp_bus_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("symp_bus"),
+            size: (BLOCK_SIZE * std::mem::size_of::<f32>()) as u64,
+            usage: storage | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let stereo_out_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("stereo_out"),
             size: STEREO_OUT_BYTES,
@@ -179,7 +190,9 @@ impl GpuSynthEngine {
         //  - fdn_lines: garbage entering the FDN feedback loop persists forever
         //    (NaN survives feedback at any decay < 1);
         //  - fx_history: read by the FIR / Leslie history taps on the first block;
-        //  - ir_taps: read until the first upload_ir.
+        //  - ir_taps: read until the first upload_ir;
+        //  - symp_bus: pass 1 (phys_synth) reads it on the very first block,
+        //    before fx_mix has written it yet.
         // Zero them once at creation (engine init — heap is fine here, not RT)
         // for driver-independent determinism. delay_buf needs no init: every
         // read of it is age-guarded by the shaders.
@@ -188,6 +201,7 @@ impl GpuSynthEngine {
         queue.write_buffer(&fx_history_buf, 0, bytemuck::cast_slice(&zero_f32[..FX_RING_LEN * 2])); // 16384*2 floats
         queue.write_buffer(&fdn_lines_buf, 0, bytemuck::cast_slice(&zero_f32)); // 8*8192 floats
         queue.write_buffer(&ir_buf, 0, bytemuck::cast_slice(&zero_f32[..IR_LEN_MAX]));
+        queue.write_buffer(&symp_bus_buf, 0, bytemuck::cast_slice(&zero_f32[..BLOCK_SIZE])); // 256 floats
 
         // --- Bind group layouts ---
         let uniform = || wgpu::BindingType::Buffer {
@@ -217,6 +231,8 @@ impl GpuSynthEngine {
                 wgpu::BindGroupLayoutEntry { binding: 2, visibility: compute(), ty: storage_rw(), count: None },
                 wgpu::BindGroupLayoutEntry { binding: 3, visibility: compute(), ty: storage_rw(), count: None },
                 wgpu::BindGroupLayoutEntry { binding: 4, visibility: compute(), ty: storage_rw(), count: None },
+                // 5: symp_bus ro (sympathetic resonance bus, previous-block dry mix)
+                wgpu::BindGroupLayoutEntry { binding: 5, visibility: compute(), ty: storage_ro(), count: None },
             ],
         });
         let layout_fx = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -233,6 +249,8 @@ impl GpuSynthEngine {
                 wgpu::BindGroupLayoutEntry { binding: 5, visibility: compute(), ty: storage_rw(), count: None },
                 wgpu::BindGroupLayoutEntry { binding: 6, visibility: compute(), ty: storage_rw(), count: None },
                 wgpu::BindGroupLayoutEntry { binding: 7, visibility: compute(), ty: storage_rw(), count: None },
+                // 8: symp_bus rw (phase 1 writes it; pass 1 reads it next block)
+                wgpu::BindGroupLayoutEntry { binding: 8, visibility: compute(), ty: storage_rw(), count: None },
             ],
         });
 
@@ -252,6 +270,7 @@ impl GpuSynthEngine {
                 wgpu::BindGroupEntry { binding: 2, resource: buf_res(&voices_buf) },
                 wgpu::BindGroupEntry { binding: 3, resource: buf_res(&delay_buf) },
                 wgpu::BindGroupEntry { binding: 4, resource: buf_res(&voice_out_buf) },
+                wgpu::BindGroupEntry { binding: 5, resource: buf_res(&symp_bus_buf) },
             ],
         });
         let bg_fx = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -266,6 +285,7 @@ impl GpuSynthEngine {
                 wgpu::BindGroupEntry { binding: 5, resource: buf_res(&fx_state_buf) },
                 wgpu::BindGroupEntry { binding: 6, resource: buf_res(&stereo_out_buf) },
                 wgpu::BindGroupEntry { binding: 7, resource: buf_res(&fdn_lines_buf) },
+                wgpu::BindGroupEntry { binding: 8, resource: buf_res(&symp_bus_buf) },
             ],
         });
 
@@ -312,6 +332,7 @@ impl GpuSynthEngine {
             fx_history_buf,
             fx_state_buf,
             fdn_lines_buf,
+            symp_bus_buf,
             stereo_out_buf,
             readback_buf,
             last_gpu_us: 0,
@@ -2052,6 +2073,93 @@ mod tests {
             "felt velocity brightening missing: upper/fund ff {:.5} vs pp {:.5}",
             upper_ff / fund_ff,
             upper_pp / fund_pp
+        );
+    }
+
+    /// SYMPATHETIC RESONANCE BUS stability: a near-silent held triad
+    /// (C4/E4/G4, velocity = 0.01, gate = 1) sits above a fortissimo C2
+    /// strike (velocity = 0.9, gate = 1). fx_mix phase 1 writes each block's
+    /// mono dry mix into symp_bus; pass 1 of the NEXT block feeds
+    /// bus * 0.0018 into every held/pedaled Piano string (natural 5.33 ms
+    /// soundboard propagation delay, zero intra-dispatch races). The bus
+    /// closes a GLOBAL feedback loop (output -> dry mix -> bus -> strings ->
+    /// output): at 0.0018 per sample the loop gain is far below 1 (strictly
+    /// passive), so the render must stay finite, DC-free (|DC| < 0.005) and
+    /// well away from the 0.99 peak rail — no runaway resonance.
+    #[tokio::test]
+    async fn piano_sympathetic_resonance_stable() {
+        let mut engine = match GpuSynthEngine::new().await {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("GPU unavailable in test environment, skipping: {e}");
+                return;
+            }
+        };
+        let mut params = InstrumentParams::default();
+        params.ir_mix = 0.0;
+        params.reverb_mix = 0.0;
+        let globals = GlobalUniforms {
+            instrument: InstrumentKind::Piano as u32,
+            ..Default::default()
+        };
+        let mut voices = [VoiceState::default(); MAX_VOICES];
+        // Near-silent held C4/E4/G4 triad (voices 0..2), distinct RNG states.
+        let triad = [
+            (261.63, 0x0A0B0C0Du32),
+            (329.63, 0x11121314u32),
+            (392.00, 0x15161718u32),
+        ];
+        for (k, &(freq, rng)) in triad.iter().enumerate() {
+            voices[k] = VoiceState {
+                freq_hz: freq,
+                velocity: 0.01,
+                gate: 1,
+                active: 1,
+                exciter_samples: 300,
+                rng_state: rng,
+                energy: 1.0,
+                instrument: InstrumentKind::Piano as u32,
+                ..Default::default()
+            };
+        }
+        // Fortissimo C2 strike (voice 3) — the resonance source.
+        voices[3] = VoiceState {
+            freq_hz: 65.41,
+            velocity: 0.9,
+            gate: 1,
+            active: 1,
+            exciter_samples: 300,
+            rng_state: 0x12345678,
+            energy: 1.0,
+            instrument: InstrumentKind::Piano as u32,
+            ..Default::default()
+        };
+        let mut out = [0.0f32; BLOCK_SIZE * 2];
+        let mut samples = Vec::with_capacity(120 * BLOCK_SIZE);
+        for _ in 0..120u32 {
+            engine
+                .render_block(&globals, &params, &mut voices, &mut out)
+                .expect("render_block failed");
+            for i in 0..BLOCK_SIZE {
+                samples.push(out[2 * i]);
+            }
+        }
+        let dc = samples.iter().sum::<f32>() / samples.len() as f32;
+        let peak = samples.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        println!(
+            "Piano sympathetic bus (120 blocks): DC {dc:+.5} | peak {peak:.4} (want finite, |DC| < 0.005, peak < 0.99)",
+        );
+        assert!(
+            samples.iter().all(|x| x.is_finite()),
+            "sympathetic bus render went non-finite (runaway feedback)"
+        );
+        assert!(
+            dc.abs() < 0.005,
+            "sympathetic bus carries DC {dc:+.5} (want < 0.005)"
+        );
+        assert!(
+            peak < 0.99,
+            "sympathetic bus peak {peak:.4} hit the rail (runaway feedback)"
         );
     }
 

@@ -27,8 +27,10 @@ Two compute passes per 256-sample block (5.33 ms @ 48 kHz):
    `read_delay_thiran_masked`), bridge-coupled by a period-normalized
    passive Weinreich drain; see section 1 (Grand Piano).
 2. **`fx_mix.wgsl`** — FX pass. One workgroup of 256 threads, one thread per
-   sample: dry mixdown (index-based pan), 256-tap FIR convolution (2048 for
-   piano), 8-channel FDN reverb, Doppler Leslie, tanh output.
+   sample: dry mixdown (index-based pan), sympathetic resonance bus write
+   (mono dry mix → `symp_bus`, consumed by pass 1 on the NEXT block),
+   256-tap FIR convolution (2048 for piano), 8-channel FDN reverb, Doppler
+   Leslie, tanh output.
 
 Shared numerical building blocks (all in `phys_synth.wgsl`):
 
@@ -102,6 +104,21 @@ in-loop HF damping, felt hammer, register level correction):**
   produce the coupled-unison beating the old synthetic `unison_glow` sines
   faked. NOTE: the output tap IS the bridge sum, so the aftersound mode
   cancels at the tap — MEASURED T60 is prompt-dominated (~0.31× hold).
+- **Sympathetic resonance bus (zero-race):** held or sustain-pedaled Piano
+  strings pick up the PREVIOUS block's mono dry mix: `symp =
+  symp_bus[i]·0.0018` is added alongside the exciter into every string write
+  (`next_a`/`next_b`/`next_c`), gated by `(gate == 1 || sustain_pedal == 1)
+  && age > 256`. fx_mix phase 1 writes `clamp(0.5·(dry.x + dry.y), −1, 1)`
+  per sample thread (own slot only); pass 1 reads it in a DIFFERENT dispatch
+  — a natural 5.33 ms soundboard propagation delay with zero intra-dispatch
+  races. The bus closes a global feedback loop (output → dry → bus → strings
+  → output); at 0.0018/sample the loop gain is far below 1 (strictly passive,
+  no runaway — MEASURED peak 0.2271 under a fortissimo C2 + held triad,
+  `piano_sympathetic_resonance_stable`). The 256-sample bus delay interferes
+  frequency-dependently with each note's own sustain (A4 ≈ 2.35 bus lengths,
+  partly destructive; C7 ≈ 11.1, mostly constructive) — MEASURED: A4 −5.8%,
+  C7 +19% RMS vs the pre-bus baseline. The Harp (section 12) reads the same
+  bus into `next_val`.
 - Waveguide per string: Thiran round-trip delay, `period_target = sr/f_k`
   (per-string detuned frequency), minus phase-delay compensation at f0 for the
   2× dispersion all-pass AND the in-loop damping LP (`tau_comp` adds
@@ -168,39 +185,41 @@ in-loop HF damping, felt hammer, register level correction):**
 - Radiation: 2048-tap procedural spruce soundboard IR (5 modal decays tuned to
   ring across the full 43 ms window) in the FX pass.
 
-**Measured baseline (Weinreich bridge coupling, dry, v = 0.9, 14336-sample
-window after the 2048-sample exciter drop):**
+**Measured baseline (Weinreich bridge coupling + sympathetic bus, dry,
+v = 0.9, 14336-sample window after the 2048-sample exciter drop):**
 
 | Register | Pitch | RMS | DC |
 |---|---|---|---|
-| Monochord E1 (41.20 Hz) | −1.0¢ | 0.0527 | −0.00032 |
-| Bichord C2 (65.41 Hz) | +0.0¢ | 0.0614 | −0.00016 |
-| Trichord A4 (440.0 Hz) | +1.0¢ | 0.0669 | −0.00216 |
-| Trichord A5 (880.0 Hz) | +1.0¢ | 0.0503 | −0.00268 |
-| Trichord C6 (1046.5 Hz) | +1.0¢ | 0.0445 | −0.00274 |
-| Trichord C7 (2093.0 Hz) | +3.0¢ | 0.0236 | −0.00304 |
+| Monochord E1 (41.20 Hz) | −1.0¢ | 0.0526 | −0.00031 |
+| Bichord C2 (65.41 Hz) | +0.0¢ | 0.0611 | −0.00015 |
+| Trichord A4 (440.0 Hz) | +0.0¢ | 0.0630 | −0.00177 |
+| Trichord A5 (880.0 Hz) | +2.0¢ | 0.0466 | −0.00197 |
+| Trichord C6 (1046.5 Hz) | +3.0¢ | 0.0387 | −0.00194 |
+| Trichord C7 (2093.0 Hz) | −1.0¢ | 0.0282 | −0.00202 |
 
-Register balance (`piano_register_loudness_balance`): C6 = 0.665× A4,
-C7 = 0.353× A4 (floor 0.35× — thin margin after the bridge-sum prompt drain;
-pre-treble-fix A5 sat at 0.0071, i.e. 0.06× A4: the fixed-width pulse's
-spectral null landed ON the fundamental). Spectral decay (A4,
+Register balance (`piano_register_loudness_balance`): C6 = 0.614× A4,
+C7 = 0.448× A4 (floor 0.35× — the bus's constructive C7 interference more
+than restored the thin 0.353× margin the prompt drain had left; pre-treble-
+fix A5 sat at 0.0071, i.e. 0.06× A4: the fixed-width pulse's spectral null
+landed ON the fundamental). Spectral decay (A4,
 `piano_harmonics_decay_faster_than_fundamental`, 128-block baseline, unison
 detune zeroed for a clean eigenmode measurement — the default 1.4¢ detune
 beats the 8th harmonics at ~5.7 Hz against the 85 ms Goertzel windows):
-fundamental +14.6 dB vs 8th harmonic (3522 Hz) +30.8 dB — differential
-+16.2 dB (test requires ≥ 6 dB; the bridge drain is frequency-flat, so the
-in-loop LP differential is unchanged). Release (A4, gate = 0): sustained RMS
-0.0798, deactivated 48 ms after note-off, tail RMS 0.0. T60: A1 3.11 s /
-A5 1.98 s — the bridge drain MULTIPLIES the bridge-sum mode's decay, so the
-MEASURED T60 (the output IS the bridge sum) collapses to ~0.31× the hold
-target (11.41 / 4.39 s at damping 0.25 → ×1.0375) at EVERY register;
-register ordering A1 > 1.4×A5 holds (MEASURED 1.57×; the old 1.8× floor was
-calibrated against the single-rate diffusion decay). Velocity dynamics
-(`piano_velocity_brightness_and_dynamics`, dry A4): pp (v = 0.25) RMS 0.0209
-/ ff (v = 0.9) 0.0669 = 3.20× (floor 2.5×); upper-harmonic (k = 4..8) /
-fundamental power 0.00002 pp vs 0.00054 ff (felt velocity brightening);
-±1.0¢ at both extremes. The bass LEVEL GAP stays closed: E1 0.0061 → 0.0527
-(8.6×).
+fundamental +16.9 dB vs 8th harmonic (3520 Hz) +28.4 dB — differential
++11.5 dB (test requires ≥ 6 dB; was +16.2 dB pre-bus — the partly
+destructive A4 bus interference shaves the differential but keeps it deep
+in the pass band). Release (A4, gate = 0): sustained RMS 0.0755, deactivated
+48 ms after note-off, tail RMS 0.0. T60: A1 3.07 s / A5 2.01 s — the bridge
+drain MULTIPLIES the bridge-sum mode's decay, so the MEASURED T60 (the
+output IS the bridge sum) collapses to ~0.31× the hold target (11.41 /
+4.39 s at damping 0.25 → ×1.0375) at EVERY register; register ordering
+A1 > 1.4×A5 holds (MEASURED 1.53×; the old 1.8× floor was calibrated
+against the single-rate diffusion decay). Velocity dynamics
+(`piano_velocity_brightness_and_dynamics`, dry A4): pp (v = 0.25) RMS
+0.0194 / ff (v = 0.9) 0.0630 = 3.24× (floor 2.5×); upper-harmonic (k =
+4..8) / fundamental power 0.00003 pp vs 0.00089 ff (felt velocity
+brightening); ±0.0¢ at both extremes. The bass LEVEL GAP stays closed:
+E1 0.0061 → 0.0526 (8.6×).
 
 **Known approximations:** the hammer is a prescribed exciter, not a two-mass
 contact simulator (Weinreich is modeled through pulse width + contact damping,
@@ -494,6 +513,10 @@ body coloration, not a per-note filter).
   (`next_val − next_val[n−1]`) drives THREE FIXED body resonances
   (96/245/470 Hz, bounded radii 0.99975/0.99960/0.99930, zero DC) — the board
   sums the string's harmonics into a warm body at fixed pitches.
+- **Sympathetic resonance bus:** held or sustain-pedaled harp strings add
+  `symp_bus[i]·0.0018` (the previous block's mono dry mix — the same
+  zero-race bus as the Piano, section 1) alongside the exciter into
+  `next_val`.
 
 ---
 
@@ -501,6 +524,13 @@ body coloration, not a per-note filter).
 
 - **Dry mixdown:** 256 voices, index-based pan (`(v&7)/7`, L 0.72–1.0 /
   R 1.0–0.72 tilt).
+- **Sympathetic resonance bus:** phase 1 writes `symp_bus[s] =
+  clamp(0.5·(dry.x + dry.y), −1, 1)` — one slot per sample thread (own slot
+  only, no intra-dispatch race). Pass 1 (phys_synth) reads the PREVIOUS
+  block's bus: Piano + Harp strings add `bus·0.0018` per sample while held
+  or sustain-pedaled (5.33 ms soundboard propagation delay; strictly passive
+  global loop — `piano_sympathetic_resonance_stable` guards finiteness/DC/
+  peak). Buffer zeroed at engine init (pass 1 reads it on the first block).
 - **FIR convolution:** 256 taps (2048 for piano soundboard), `ir_mix` wet/dry.
   IRs are procedural (`ir_gen.rs`): per-instrument modal resonances; **P6 dense
   IRs** add a deterministic sparse-reflection scatter (~35% tap density,
@@ -549,12 +579,17 @@ body coloration, not a per-note filter).
   DC −0.00007. Brass A4 — fundamental +52.3 dB, harmonics 2–8 +50.8 dB,
   2nd harmonic +34.8 dB, DC +0.00025.
 - **Piano spectral decay + register balance (harpsichord + treble fix +
-  Weinreich bridge coupling):** A4 8th harmonic decays +16.2 dB faster than
-  the fundamental (128-block baseline, test requires ≥ 6 dB); C6/C7 hold
-  0.665×/0.353× of the A4 RMS (floor 0.35×); E1 RMS 0.0061 → 0.0527; all
-  registers |DC| < 0.005. Velocity dynamics: pp/ff RMS ratio 3.20× (floor
-  2.5×), upper/fund 0.00002 vs 0.00054 (ff brighter). T60 (bridge-sum
-  prompt-dominated): A1 3.11 s / A5 1.98 s, ordering > 1.4× holds.
+  Weinreich bridge coupling + sympathetic bus):** A4 8th harmonic decays
+  +11.5 dB faster than the fundamental (128-block baseline, test requires
+  ≥ 6 dB); C6/C7 hold 0.614×/0.448× of the A4 RMS (floor 0.35×); E1 RMS
+  0.0061 → 0.0526; all registers |DC| < 0.005. Velocity dynamics: pp/ff
+  RMS ratio 3.24× (floor 2.5×), upper/fund 0.00003 vs 0.00089 (ff
+  brighter). T60 (bridge-sum prompt-dominated): A1 3.07 s / A5 2.01 s,
+  ordering > 1.4× holds.
+- **Sympathetic resonance bus (120 blocks, held C4/E4/G4 triad at v = 0.01
+  + fortissimo C2):** finite, DC +0.00089 (< 0.005), peak 0.2271 (< 0.99 —
+  the global output→dry→bus→strings loop is strictly passive at 0.0018/sample;
+  no runaway).
 - **Brass register stability:** 220–1318 Hz all sustain (late RMS 0.227–
   0.239) with clean f0/2f0 spectra locked at every pitch — no parasitic
   capture, no subharmonic collapse.
@@ -563,7 +598,7 @@ body coloration, not a per-note filter).
   hiss feeding the IR/FDN bus (`brass_release_decays_to_silence`).
 - **FDN max-decay stress (0.98, fully wet):** finite, < 90% tanh saturation.
 - **Multi-timbral:** identical output under different global instrument stamps.
-- **Suite:** 43/43 tests; live probes: 12/12 instruments audible, MIDI chord
+- **Suite:** 45/45 tests; live probes: 12/12 instruments audible, MIDI chord
   injection, 200-voice stress; RT: 0 underruns @ 187.4–187.6 callbacks/s,
   GPU 1.2–2.5 ms/block vs 5.33 ms budget.
 
