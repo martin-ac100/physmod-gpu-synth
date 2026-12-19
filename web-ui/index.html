@@ -19,6 +19,7 @@
     .ctrl { display: flex; gap: 8px; align-items: center; background: var(--panel); padding: 12px 16px; border-radius: 8px; border: 1px solid #334155; margin-bottom: 14px; flex-wrap: wrap; }
     .ctrl button { padding: 8px 14px; border: 1px solid #334155; background: #0f172a; color: var(--text); border-radius: 6px; cursor: pointer; font-weight: bold; }
     .ctrl button.on { background: var(--accent); color: #0f172a; }
+    .ctrl select { padding: 8px; border: 1px solid #334155; background: #0f172a; color: var(--text); border-radius: 6px; cursor: pointer; font-weight: bold; }
     .ctrl .grow { flex: 1; min-width: 160px; }
     label { display: flex; justify-content: space-between; font-size: 13px; margin-bottom: 4px; }
     input[type=range] { width: 100%; accent-color: var(--accent); }
@@ -138,6 +139,8 @@
   <div class="ctrl">
     <div class="grow"><label>Master Gain</label><input type="range" id="master_gain" min="0" max="1" step="0.01" value="0.45"></div>
     <div class="grow"><label>Mod Wheel (Leslie / Vibrato / Growl)</label><input type="range" id="mod_wheel" min="0" max="1" step="0.01" value="0"></div>
+    <div class="grow"><label>MIDI Input</label><select id="midi_port"></select></div>
+    <button id="midi_refresh" title="Rescan MIDI input devices">⟳ Rescan</button>
     <button id="sustain">Sustain: OFF</button>
     <button id="panic">Panic</button>
   </div>
@@ -172,6 +175,8 @@
     };
     const scalarParams = Object.keys(params).filter(k => typeof params[k] === "number");
 
+    let lastMidiPorts = null;
+
     ws.onopen = () => { statusEl.textContent = "Connected"; statusEl.style.color = "#4ade80"; send({ type: "get_state" }); };
     ws.onclose = () => { statusEl.textContent = "Disconnected"; statusEl.style.color = "#f87171"; };
 
@@ -195,6 +200,28 @@
         if (panel) panel.classList.add("active");
         const port = s.selected_midi_port ? ` | MIDI: ${s.selected_midi_port}` : "";
         telemetryEl.textContent = ` | Voices: ${s.active_voices}/256 | GPU: ${s.gpu_time_us} us${port}`;
+        // Sync MIDI input select (only rebuild when the list changes).
+        const portSel = document.getElementById("midi_port");
+        const ports = Array.isArray(s.midi_ports) ? s.midi_ports : [];
+        const key = ports.join("\u0001");
+        if (key !== lastMidiPorts) {
+          const preserve = s.selected_midi_port || portSel.value || "";
+          portSel.innerHTML = "";
+          if (ports.length === 0) {
+            const opt = document.createElement("option");
+            opt.textContent = "(no MIDI inputs)";
+            opt.disabled = true;
+            portSel.appendChild(opt);
+          } else {
+            for (const p of ports) {
+              const opt = document.createElement("option");
+              opt.value = p; opt.textContent = p;
+              portSel.appendChild(opt);
+            }
+          }
+          lastMidiPorts = key;
+          if (ports.includes(preserve)) portSel.value = preserve;
+        }
       } else if (msg.type === "telemetry") {
         telemetryEl.textContent = ` | Voices: ${msg.active_voices}/256 | GPU: ${msg.gpu_time_us} us | Peak: ${msg.peak_l.toFixed(2)}/${msg.peak_r.toFixed(2)}`;
       } else if (msg.type === "error") {
@@ -238,6 +265,9 @@
       send({ type: "set_sustain", down: sustainDown });
     };
     document.getElementById("panic").onclick = () => send({ type: "panic" });
+    const portSel = document.getElementById("midi_port");
+    portSel.onchange = () => { const v = portSel.value; if (v) send({ type: "select_midi_port", name: v }); };
+    document.getElementById("midi_refresh").onclick = () => send({ type: "refresh_midi_ports" });
 
     const notes = [60, 62, 64, 65, 67, 69, 71, 72];
     const labels = ["C4", "D4", "E4", "F4", "G4", "A4", "B4", "C5"];

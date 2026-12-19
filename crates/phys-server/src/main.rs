@@ -194,6 +194,55 @@ async fn main() -> Result<()> {
         midi_tx: midi_tx.clone(),
     };
     ipc::spawn_telemetry(hub.clone());
+
+    // --- MIDI hot-plug rediscovery poller ---
+    // The startup scan (above) is a one-shot: a keyboard plugged in after
+    // launch would never appear. This background thread re-enumerates ALSA
+    // input ports every 3 s (control plane, not RT — logging is fine) and,
+    // when the list changes, refreshes the shared snapshot and broadcasts a
+    // fresh StateSnapshot so every frontend's MIDI dropdown repopulates on
+    // its own. Transient ALSA scan errors SKIP the cycle instead of wiping
+    // the published list. The client-side `refresh_midi_ports` IPC command
+    // remains the immediate (button-driven) trigger.
+    {
+        let shared = shared.clone();
+        let events = events.clone();
+        std::thread::Builder::new()
+            .name("midi-rediscover".to_string())
+            .spawn(move || {
+                let mut last: Vec<String> = shared.state.lock().unwrap().full.midi_ports.clone();
+                loop {
+                    std::thread::sleep(Duration::from_secs(3));
+                    let fresh = match midi::MidiManager::list_ports() {
+                        Ok(f) => f,
+                        Err(e) => {
+                            warn!("MIDI: port rescan failed: {e:#}");
+                            continue;
+                        }
+                    };
+                    if fresh != last {
+                        info!("MIDI: input ports changed: {:?} -> {:?}", last, fresh);
+                        let state = {
+                            let mut snap = shared.state.lock().unwrap();
+                            snap.full.midi_ports = fresh.clone();
+                            if let Some(sel) = snap.full.selected_midi_port.clone() {
+                                if !fresh.contains(&sel) {
+                                    warn!(
+                                        "MIDI: selected port '{sel}' is no longer present — \
+                                         re-select it in the frontend"
+                                    );
+                                }
+                            }
+                            snap.full.clone()
+                        };
+                        let _ = events.send(ServerMsg::StateSnapshot { state });
+                    }
+                    last = fresh;
+                }
+            })
+            .ok();
+    }
+
     ipc::run_ipc_server("127.0.0.1:9001", hub).await?;
     Ok(())
 }

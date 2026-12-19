@@ -115,6 +115,25 @@ async fn handle_client_msg(hub: &IpcHub, msg: ClientMsg, socket: &mut WebSocket)
                 }
             }
         }
+        ClientMsg::RefreshMidiPorts => {
+            // Hot-plug support: rescan ALSA input ports and push the fresh
+            // list to every client (the web UI's MIDI dropdown repopulates
+            // from the snapshot). The selection itself is untouched — the
+            // user re-picks from the refreshed list if their port vanished.
+            match MidiManager::list_ports() {
+                Ok(ports) => {
+                    hub.shared.state.lock().unwrap().full.midi_ports = ports;
+                    let _ = hub.events.send(ServerMsg::StateSnapshot {
+                        state: read_snapshot(hub),
+                    });
+                }
+                Err(e) => {
+                    let _ = hub.events.send(ServerMsg::Error {
+                        message: format!("MIDI port scan failed: {e:#}"),
+                    });
+                }
+            }
+        }
         // Everything else is routed to the render thread as a synth command.
         // Note: SetInstrument is applied (incl. GPU IR upload) by the render
         // thread on the next block.

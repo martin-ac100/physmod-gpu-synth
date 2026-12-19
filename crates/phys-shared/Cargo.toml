@@ -7,3 +7,6 @@ edition.workspace = true
 bytemuck.workspace = true
 serde.workspace = true
 hound = "3.5"
+
+[dev-dependencies]
+serde_json.workspace = true
