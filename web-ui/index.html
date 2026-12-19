@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <title>GPU Physical Modeling Synth v2 — 12 Real Instruments</title>
+  <title>GPU Physical Modeling Synth v2 — 16 Engines · 128 Presets</title>
   <style>
     :root { --bg: #0f172a; --panel: #1e293b; --accent: #38bdf8; --text: #e2e8f0; }
     body { margin: 0; font-family: system-ui, sans-serif; background: var(--bg); color: var(--text); padding: 16px; }
@@ -139,6 +139,7 @@
   <div class="ctrl">
     <div class="grow"><label>Master Gain</label><input type="range" id="master_gain" min="0" max="1" step="0.01" value="0.45"></div>
     <div class="grow"><label>Mod Wheel (Leslie / Vibrato / Growl)</label><input type="range" id="mod_wheel" min="0" max="1" step="0.01" value="0"></div>
+    <div class="grow"><label>Preset Bank (128 programs)</label><select id="preset_sel"></select></div>
     <div class="grow"><label>MIDI Input</label><select id="midi_port"></select></div>
     <button id="midi_refresh" title="Rescan MIDI input devices">⟳ Rescan</button>
     <button id="sustain">Sustain: OFF</button>
@@ -176,6 +177,7 @@
     const scalarParams = Object.keys(params).filter(k => typeof params[k] === "number");
 
     let lastMidiPorts = null;
+    let lastPresetBank = null;
 
     ws.onopen = () => { statusEl.textContent = "Connected"; statusEl.style.color = "#4ade80"; send({ type: "get_state" }); };
     ws.onclose = () => { statusEl.textContent = "Disconnected"; statusEl.style.color = "#f87171"; };
@@ -222,6 +224,30 @@
           lastMidiPorts = key;
           if (ports.includes(preserve)) portSel.value = preserve;
         }
+        // Sync the preset bank select (rebuild only when the list changes;
+        // programmatic .value assignment never fires onchange, so no echo).
+        const presetSel = document.getElementById("preset_sel");
+        const presets = Array.isArray(s.presets) ? s.presets : [];
+        if (presets.length && presets.length !== lastPresetBank) {
+          presetSel.innerHTML = "";
+          let group = null, cat = null;
+          for (const p of presets) {
+            if (p.category !== cat) {
+              cat = p.category;
+              group = document.createElement("optgroup");
+              group.label = cat;
+              presetSel.appendChild(group);
+            }
+            const opt = document.createElement("option");
+            opt.value = String(p.program);
+            opt.textContent = `${p.program}. ${p.name}`;
+            group.appendChild(opt);
+          }
+          lastPresetBank = presets.length;
+        }
+        if (typeof s.preset_index === "number" && presetSel.value !== String(s.preset_index)) {
+          presetSel.value = String(s.preset_index);
+        }
       } else if (msg.type === "telemetry") {
         telemetryEl.textContent = ` | Voices: ${msg.active_voices}/256 | GPU: ${msg.gpu_time_us} us | Peak: ${msg.peak_l.toFixed(2)}/${msg.peak_r.toFixed(2)}`;
       } else if (msg.type === "error") {
@@ -267,6 +293,8 @@
     document.getElementById("panic").onclick = () => send({ type: "panic" });
     const portSel = document.getElementById("midi_port");
     portSel.onchange = () => { const v = portSel.value; if (v) send({ type: "select_midi_port", name: v }); };
+    const presetSelEl = document.getElementById("preset_sel");
+    presetSelEl.onchange = () => send({ type: "select_preset", program: parseInt(presetSelEl.value, 10) });
     document.getElementById("midi_refresh").onclick = () => send({ type: "refresh_midi_ports" });
 
     const notes = [60, 62, 64, 65, 67, 69, 71, 72];

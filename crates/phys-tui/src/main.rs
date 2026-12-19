@@ -57,6 +57,7 @@ impl SharedState {
 enum OutboundKeyAction {
     SetInstrument(InstrumentKind),
     CycleInstrument,
+    SelectPreset(u8),
     SetSustain(bool),
     NoteBlip(u8),
     SetMasterGain(f32),
@@ -98,6 +99,7 @@ fn key_to_outbound(
     params: &InstrumentParams,
     ports: &[String],
     selected: Option<&str>,
+    preset_index: u8,
 ) -> Vec<OutboundKeyAction> {
     match key {
         KeyCode::Char('1') => vec![OutboundKeyAction::SetInstrument(InstrumentKind::Piano)],
@@ -110,6 +112,10 @@ fn key_to_outbound(
         KeyCode::Char('8') => vec![OutboundKeyAction::SetInstrument(InstrumentKind::Flute)],
         KeyCode::Char('9') => vec![OutboundKeyAction::SetInstrument(InstrumentKind::Timpani)],
         KeyCode::Tab => vec![OutboundKeyAction::CycleInstrument],
+        // Factory preset bank navigation (wraps at the ends; the server
+        // clamps anyway — 128 programs, 0..127).
+        KeyCode::PageUp => vec![OutboundKeyAction::SelectPreset(preset_index.saturating_sub(1))],
+        KeyCode::PageDown => vec![OutboundKeyAction::SelectPreset(preset_index.saturating_add(1).min(127))],
         KeyCode::Char(' ') => vec![OutboundKeyAction::SetSustain(!sustain)],
         KeyCode::Char('z') => vec![OutboundKeyAction::NoteBlip(60)], // C4
         KeyCode::Char('x') => vec![OutboundKeyAction::NoteBlip(62)], // D4
@@ -304,9 +310,13 @@ async fn main() -> Result<()> {
             let gain = st.master_gain();
             let ir = st.ir_mix();
             let err_line = st.last_error.as_deref().map(|e| format!("Last error: {}", e)).unwrap_or_default();
-            let help = "Keys: 1-9 instrument, Tab cycles all 16 | [ ] MIDI port | zxcvbnm C4-B4 scale (blip) | Space sustain | Up/Down gain | Left/Right IR mix | p panic | q quit";
+            let preset_label = match st.synth.presets.get(st.synth.preset_index as usize) {
+                Some(p) => format!("{:3} {}", st.synth.preset_index, p.name),
+                None => format!("{:3} (bank empty)", st.synth.preset_index),
+            };
+            let help = "Keys: 1-9 instrument, Tab cycles all 16 | PgUp/PgDn preset | [ ] MIDI port | zxcvbnm C4-B4 scale (blip) | Space sustain | Up/Down gain | Left/Right IR mix | p panic | q quit";
             let body = format!(
-                " Connection: {}\n\nMIDI PORTS   Selected: {}\n{}\nTELEMETRY   Voices: {}/{}  GPU: {} us  Peak L: {:.2}  R: {:.2}\n\nPARAMS      Gain: {:.2}  Sustain: {}  IR mix: {:.2}  Reverb: {:.2}  Instrument: {} ({})\n\n{}\n{}",
+                " Connection: {}\n\nMIDI PORTS   Selected: {}\n{}\nTELEMETRY   Voices: {}/{}  GPU: {} us  Peak L: {:.2}  R: {:.2}\n\nPARAMS      Gain: {:.2}  Sustain: {}  IR mix: {:.2}  Reverb: {:.2}  Instrument: {} ({})\nPRESET       {}\n\n{}\n{}",
                 if st.connected { "connected" } else { "disconnected — retrying every 2s" },
                 sel,
                 ports,
@@ -321,13 +331,14 @@ async fn main() -> Result<()> {
                 st.synth.params.reverb_mix,
                 short_name(st.synth.instrument),
                 st.synth.instrument.display_name(),
+                preset_label,
                 err_line,
                 help,
             );
             let body_block = Paragraph::new(body).block(Block::default().borders(Borders::ALL).title("Physical Modeling Engine"));
             f.render_widget(body_block, chunks[1]);
 
-            let footer = Paragraph::new(" [1..9] Instrument  [Tab] Cycle all 16  [[ / ]] MIDI port  [zxcvbnm] C-scale  [Space] Sustain  [Up/Down] Gain  [Left/Right] IR mix  [p] Panic  [q] Quit ")
+            let footer = Paragraph::new(" [1..9] Instrument  [Tab] Cycle all 16  [PgUp/PgDn] Preset  [[ / ]] MIDI port  [zxcvbnm] C-scale  [Space] Sustain  [Up/Down] Gain  [Left/Right] IR mix  [p] Panic  [q] Quit ")
                 .block(Block::default().borders(Borders::ALL));
             f.render_widget(footer, chunks[2]);
         })?;
@@ -344,6 +355,7 @@ async fn main() -> Result<()> {
                     &st.synth.params,
                     &st.synth.midi_ports,
                     st.synth.selected_midi_port.as_deref(),
+                    st.synth.preset_index,
                 ) {
                     match action {
                         OutboundKeyAction::CycleInstrument => {
@@ -353,6 +365,9 @@ async fn main() -> Result<()> {
                         }
                         OutboundKeyAction::SetInstrument(k) => {
                             let _ = outbound_tx.send(ClientMsg::SetInstrument { instrument: k });
+                        }
+                        OutboundKeyAction::SelectPreset(program) => {
+                            let _ = outbound_tx.send(ClientMsg::SelectPreset { program });
                         }
                         OutboundKeyAction::SetSustain(down) => {
                             let _ = outbound_tx.send(ClientMsg::SetSustain { down });
@@ -406,22 +421,36 @@ mod tests {
             ('8', InstrumentKind::Flute),
             ('9', InstrumentKind::Timpani),
         ] {
-            let acts = key_to_outbound(KeyCode::Char(k), false, 0.45, 0.7, &InstrumentParams::default(), &[], None);
+            let acts = key_to_outbound(KeyCode::Char(k), false, 0.45, 0.7, &InstrumentParams::default(), &[], None, 0);
             assert!(matches!(acts.as_slice(), [OutboundKeyAction::SetInstrument(k2)] if *k2 == kind));
         }
     }
 
     #[test]
     fn tab_produces_cycle_instrument() {
-        let acts = key_to_outbound(KeyCode::Tab, false, 0.45, 0.7, &InstrumentParams::default(), &[], None);
+        let acts = key_to_outbound(KeyCode::Tab, false, 0.45, 0.7, &InstrumentParams::default(), &[], None, 0);
         assert!(matches!(acts.as_slice(), [OutboundKeyAction::CycleInstrument]));
     }
 
     #[test]
+    fn pageup_pagedown_preset_navigation() {
+        // PageDown: next program; PageUp: previous, saturating at 0 and
+        // clamping at 127 (the server clamps too — belt and braces).
+        let acts = key_to_outbound(KeyCode::PageDown, false, 0.45, 0.7, &InstrumentParams::default(), &[], None, 41);
+        assert!(matches!(acts.as_slice(), [OutboundKeyAction::SelectPreset(p)] if *p == 42));
+        let acts = key_to_outbound(KeyCode::PageUp, false, 0.45, 0.7, &InstrumentParams::default(), &[], None, 41);
+        assert!(matches!(acts.as_slice(), [OutboundKeyAction::SelectPreset(p)] if *p == 40));
+        let acts = key_to_outbound(KeyCode::PageUp, false, 0.45, 0.7, &InstrumentParams::default(), &[], None, 0);
+        assert!(matches!(acts.as_slice(), [OutboundKeyAction::SelectPreset(p)] if *p == 0));
+        let acts = key_to_outbound(KeyCode::PageDown, false, 0.45, 0.7, &InstrumentParams::default(), &[], None, 127);
+        assert!(matches!(acts.as_slice(), [OutboundKeyAction::SelectPreset(p)] if *p == 127));
+    }
+
+    #[test]
     fn sustain_toggle() {
-        let acts = key_to_outbound(KeyCode::Char(' '), false, 0.45, 0.7, &InstrumentParams::default(), &[], None);
+        let acts = key_to_outbound(KeyCode::Char(' '), false, 0.45, 0.7, &InstrumentParams::default(), &[], None, 0);
         assert!(matches!(acts.as_slice(), [OutboundKeyAction::SetSustain(b)] if *b));
-        let acts = key_to_outbound(KeyCode::Char(' '), true, 0.45, 0.7, &InstrumentParams::default(), &[], None);
+        let acts = key_to_outbound(KeyCode::Char(' '), true, 0.45, 0.7, &InstrumentParams::default(), &[], None, 0);
         assert!(matches!(acts.as_slice(), [OutboundKeyAction::SetSustain(b)] if !*b));
     }
 
@@ -431,20 +460,20 @@ mod tests {
             ('z', 60u8), ('x', 62), ('c', 64), ('v', 65), ('b', 67), ('n', 69), ('m', 71),
         ];
         for (k, note) in expected {
-            let acts = key_to_outbound(KeyCode::Char(k), false, 0.45, 0.7, &InstrumentParams::default(), &[], None);
+            let acts = key_to_outbound(KeyCode::Char(k), false, 0.45, 0.7, &InstrumentParams::default(), &[], None, 0);
             assert!(matches!(acts.as_slice(), [OutboundKeyAction::NoteBlip(n)] if *n == note));
         }
     }
 
     #[test]
     fn gain_arrow_up_down_clamping() {
-        let acts = key_to_outbound(KeyCode::Up, false, 1.0, 0.7, &InstrumentParams::default(), &[], None);
+        let acts = key_to_outbound(KeyCode::Up, false, 1.0, 0.7, &InstrumentParams::default(), &[], None, 0);
         assert!(matches!(acts.as_slice(), [OutboundKeyAction::SetMasterGain(g)] if (*g - 1.0).abs() < 1e-6));
-        let acts = key_to_outbound(KeyCode::Down, false, 0.0, 0.7, &InstrumentParams::default(), &[], None);
+        let acts = key_to_outbound(KeyCode::Down, false, 0.0, 0.7, &InstrumentParams::default(), &[], None, 0);
         assert!(matches!(acts.as_slice(), [OutboundKeyAction::SetMasterGain(g)] if (*g - 0.0).abs() < 1e-6));
-        let acts = key_to_outbound(KeyCode::Up, false, 0.5, 0.7, &InstrumentParams::default(), &[], None);
+        let acts = key_to_outbound(KeyCode::Up, false, 0.5, 0.7, &InstrumentParams::default(), &[], None, 0);
         assert!(matches!(acts.as_slice(), [OutboundKeyAction::SetMasterGain(g)] if (*g - 0.55).abs() < 1e-6));
-        let acts = key_to_outbound(KeyCode::Down, false, 0.5, 0.7, &InstrumentParams::default(), &[], None);
+        let acts = key_to_outbound(KeyCode::Down, false, 0.5, 0.7, &InstrumentParams::default(), &[], None, 0);
         assert!(matches!(acts.as_slice(), [OutboundKeyAction::SetMasterGain(g)] if (*g - 0.45).abs() < 1e-6));
     }
 
@@ -452,20 +481,20 @@ mod tests {
     fn ir_mix_arrow_left_right_clamping() {
         let mut p = InstrumentParams::default();
         p.ir_mix = 1.0;
-        let acts = key_to_outbound(KeyCode::Right, false, 0.45, 1.0, &p, &[], None);
+        let acts = key_to_outbound(KeyCode::Right, false, 0.45, 1.0, &p, &[], None, 0);
         match &acts[0] {
             OutboundKeyAction::SetUpdateParams(q) => assert!((q.ir_mix - 1.0).abs() < 1e-6),
             other => panic!("expected SetUpdateParams, got {:?}", other),
         }
         p.ir_mix = 0.0;
-        let acts = key_to_outbound(KeyCode::Left, false, 0.45, 0.0, &p, &[], None);
+        let acts = key_to_outbound(KeyCode::Left, false, 0.45, 0.0, &p, &[], None, 0);
         match &acts[0] {
             OutboundKeyAction::SetUpdateParams(q) => assert!((q.ir_mix - 0.0).abs() < 1e-6),
             other => panic!("expected SetUpdateParams, got {:?}", other),
         }
         let mut p2 = InstrumentParams::default();
         p2.ir_mix = 0.5;
-        let acts = key_to_outbound(KeyCode::Right, false, 0.45, 0.5, &p2, &[], None);
+        let acts = key_to_outbound(KeyCode::Right, false, 0.45, 0.5, &p2, &[], None, 0);
         match &acts[0] {
             OutboundKeyAction::SetUpdateParams(q) => {
                 assert!((q.ir_mix - 0.55).abs() < 1e-6);
@@ -479,36 +508,36 @@ mod tests {
     fn midi_port_cycling_bracket_keys() {
         let ports: Vec<String> = vec!["A".into(), "B".into(), "C".into()];
         // Next: wraps around from the last port, picks first when nothing selected.
-        let acts = key_to_outbound(KeyCode::Char(']'), false, 0.45, 0.7, &InstrumentParams::default(), &ports, Some("C"));
+        let acts = key_to_outbound(KeyCode::Char(']'), false, 0.45, 0.7, &InstrumentParams::default(), &ports, Some("C"), 0);
         assert!(matches!(acts.as_slice(), [OutboundKeyAction::SelectMidiPort(s)] if s == "A"));
-        let acts = key_to_outbound(KeyCode::Char(']'), false, 0.45, 0.7, &InstrumentParams::default(), &ports, Some("A"));
+        let acts = key_to_outbound(KeyCode::Char(']'), false, 0.45, 0.7, &InstrumentParams::default(), &ports, Some("A"), 0);
         assert!(matches!(acts.as_slice(), [OutboundKeyAction::SelectMidiPort(s)] if s == "B"));
-        let acts = key_to_outbound(KeyCode::Char(']'), false, 0.45, 0.7, &InstrumentParams::default(), &ports, None);
+        let acts = key_to_outbound(KeyCode::Char(']'), false, 0.45, 0.7, &InstrumentParams::default(), &ports, None, 0);
         assert!(matches!(acts.as_slice(), [OutboundKeyAction::SelectMidiPort(s)] if s == "A"));
         // Prev: wraps around from the first port, picks last when nothing selected.
-        let acts = key_to_outbound(KeyCode::Char('['), false, 0.45, 0.7, &InstrumentParams::default(), &ports, Some("A"));
+        let acts = key_to_outbound(KeyCode::Char('['), false, 0.45, 0.7, &InstrumentParams::default(), &ports, Some("A"), 0);
         assert!(matches!(acts.as_slice(), [OutboundKeyAction::SelectMidiPort(s)] if s == "C"));
-        let acts = key_to_outbound(KeyCode::Char('['), false, 0.45, 0.7, &InstrumentParams::default(), &ports, Some("B"));
+        let acts = key_to_outbound(KeyCode::Char('['), false, 0.45, 0.7, &InstrumentParams::default(), &ports, Some("B"), 0);
         assert!(matches!(acts.as_slice(), [OutboundKeyAction::SelectMidiPort(s)] if s == "A"));
-        let acts = key_to_outbound(KeyCode::Char('['), false, 0.45, 0.7, &InstrumentParams::default(), &ports, None);
+        let acts = key_to_outbound(KeyCode::Char('['), false, 0.45, 0.7, &InstrumentParams::default(), &ports, None, 0);
         assert!(matches!(acts.as_slice(), [OutboundKeyAction::SelectMidiPort(s)] if s == "C"));
         // No ports discovered: keys are inert.
-        let acts = key_to_outbound(KeyCode::Char(']'), false, 0.45, 0.7, &InstrumentParams::default(), &[], None);
+        let acts = key_to_outbound(KeyCode::Char(']'), false, 0.45, 0.7, &InstrumentParams::default(), &[], None, 0);
         assert!(acts.is_empty());
-        let acts = key_to_outbound(KeyCode::Char('['), false, 0.45, 0.7, &InstrumentParams::default(), &[], None);
+        let acts = key_to_outbound(KeyCode::Char('['), false, 0.45, 0.7, &InstrumentParams::default(), &[], None, 0);
         assert!(acts.is_empty());
         // Unknown selection (stale snapshot): next picks first, prev picks last.
-        let acts = key_to_outbound(KeyCode::Char(']'), false, 0.45, 0.7, &InstrumentParams::default(), &ports, Some("ZZZ"));
+        let acts = key_to_outbound(KeyCode::Char(']'), false, 0.45, 0.7, &InstrumentParams::default(), &ports, Some("ZZZ"), 0);
         assert!(matches!(acts.as_slice(), [OutboundKeyAction::SelectMidiPort(s)] if s == "A"));
-        let acts = key_to_outbound(KeyCode::Char('['), false, 0.45, 0.7, &InstrumentParams::default(), &ports, Some("ZZZ"));
+        let acts = key_to_outbound(KeyCode::Char('['), false, 0.45, 0.7, &InstrumentParams::default(), &ports, Some("ZZZ"), 0);
         assert!(matches!(acts.as_slice(), [OutboundKeyAction::SelectMidiPort(s)] if s == "C"));
     }
 
     #[test]
     fn panic_action_and_unknown_key_ignored() {
-        let acts = key_to_outbound(KeyCode::Char('p'), false, 0.45, 0.7, &InstrumentParams::default(), &[], None);
+        let acts = key_to_outbound(KeyCode::Char('p'), false, 0.45, 0.7, &InstrumentParams::default(), &[], None, 0);
         assert!(matches!(acts.as_slice(), [OutboundKeyAction::Panic]));
-        let acts = key_to_outbound(KeyCode::F(13), false, 0.45, 0.7, &InstrumentParams::default(), &[], None);
+        let acts = key_to_outbound(KeyCode::F(13), false, 0.45, 0.7, &InstrumentParams::default(), &[], None, 0);
         assert!(acts.is_empty());
     }
 }

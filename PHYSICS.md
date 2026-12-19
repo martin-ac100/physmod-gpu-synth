@@ -722,10 +722,11 @@ section engine/FX constraints, showcase names.
   Bowed +47.3 dB / −3.0¢ unchanged. Side effect: wind pp levels now sit
   close to sustained (pp/ff ≈ 1.2–1.6×) — the boosts lift the whole limit
   cycle, not just the bootstrap.
-- **Four post-brief engines + 128-preset bank (2026-12-19):** suite 52/52
+- **Four post-brief engines + 128-preset bank (2026-12-19):** suite 53/53
   (phys-server 30 incl. MIDI `program_change`, phys-shared 14 incl. 5 bank
-  tests, phys-tui 8); naga SPV OK phys_synth 20599 words (fx_mix untouched —
-  engines 1..15 share the 256-tap IR path); `all_instruments_render_finite_
+  tests, phys-tui 9 incl. PgUp/PgDn preset navigation); naga SPV OK
+  phys_synth 20599 words (fx_mix untouched — engines 1..15 share the
+  256-tap IR path); `all_instruments_render_finite_
   and_audible` extended to all 16 engines (live Vulkan adapter: PipeOrgan
   additive bank, TechnoVa polyBLEP supersaw + resonant LP, TechnoFm 2-op FM,
   RockGuitar KS + 3-stage ADAA cascade all finite AND audible at default
@@ -734,6 +735,12 @@ section engine/FX constraints, showcase names.
   sequential programs, unique names, every f32 finite and |x| ≤ 10 (bytemuck
   sweep), section FX constraints (pipe-organ reverb 0.45..0.68/0.85..0.93,
   rock ir 0.78..0.90/rev 0.14..0.28, techno ir_mix 0.0).
+  LIVE IPC PROBE (dependency-free WS client, server on :9001): 13/13 checks —
+  snapshot carries 128 presets, `select_preset` 60/108/36/200 -> rock_guitar
+  (drive 0.78, ir 0.84) / techno_va (ir 0.0 dry) / pipe_organ (rev 0.60) /
+  clamped 127 techno_fm; all four new engines upload procedural IRs.
+  Frontends: web UI preset dropdown (optgroup per category, preset_index
+  sync), TUI PgUp/PgDn navigation + preset name display.
 - **Leslie 800 Hz crossover (this run):** suite 46/46 (incl. MIDI wire-format
   test); `verify_wgsl_16_byte_alignment` green — FxState still 80 B with the
   f32 `leslie_lp_l/r` pair mirroring the former `_p1/_p2` pad slots at

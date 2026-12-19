@@ -96,6 +96,7 @@ embedded via `include_str!`.
 |-----|--------|
 | `1`–`9` | Select instrument |
 | `Tab` | Cycle all 16 engines |
+| `PgUp` / `PgDn` | Preset prev/next (128-program factory bank) |
 | `[` / `]` | Cycle MIDI input port |
 | `z x c v b n m` | C4–B4 note blips |
 | `Space` | Sustain pedal |
