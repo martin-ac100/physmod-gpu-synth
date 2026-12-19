@@ -15,7 +15,7 @@
 //   12 = Pipe Organ (additive flue/reed stops + chiff + wind noise)
 //   13 = Techno VA Synth (polyBLEP supersaw + resonant 2-pole LP + ADAA drive)
 //   14 = Techno FM Synth (2-op FM + phase feedback + index envelope)
-//   15 = Rock Guitar (high-gain KS waveguide + 3-stage ADAA cascade)
+//   15 = Rock Guitar (bright humbucker KS -> shared Plexi bus in fx_mix)
 //
 // Dispatch: MAX_VOICES/64 workgroups of 64 threads — one thread per voice,
 // each a serial per-sample physics loop. Inactive voices early-out (cheap).
@@ -1759,9 +1759,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
             // Filter envelope: log-cutoff sweep from the top down, length set
             // by the decay param (decay 1.0 -> ~1.7 s tail, 0.1 -> ~0.18 s).
+            // MIDI velocity opens the sweep (mix(0.55, 1.0, vel)): a soft
+            // strike starts darker and lands lower, a hard strike brighter.
             let tf = f32(v.age_samples) / sr;
             let decay_rate = 0.6 + (1.0 - params.rhodes_decay) * 5.5;
-            let f_env = exp(-tf * decay_rate);
+            let f_env = exp(-tf * decay_rate) * mix(0.55, 1.0, v.velocity);
 
             // Resonant 2-pole LP (same resonator recurrence as the modal
             // banks): H(z) = 1/(1 - 2r cos wc z^-1 + r^2 z^-2); peak gain
@@ -1794,6 +1796,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             osc += poly_saw(v.modal_y3.w, base_freq * (1.0 + det * 1.03) * inv_sr);
             osc += poly_saw(v.phase_main, base_freq * inv_sr);
             osc += poly_square(v.phase_sub, base_freq * 0.5 * inv_sr) * 0.55;
+            // Unity gain staging: five saws (+-1 each) + the 0.55 sub can sum
+            // to ~5.5 — scale into ~[-1, 1] BEFORE the DC blocker so the
+            // resonator drive and the tanh grit stage see line level instead
+            // of pinning the output to the tanh rail.
+            osc *= 0.18;
 
             // DC blocker on the filter input: the resonator's DC gain is
             // 1/(1 - sa1 + sa2) (large at low cutoff + high resonance) and
@@ -1804,12 +1811,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             v.modal_y1.z = osc;
             v.modal_y1.w = dc_in;
 
-            // Soft-limit the resonator state as well as its output. At high
-            // buzz the resonant peak compresses into a clean squelch instead
-            // of ringing up; the preceding DC blocker keeps that limiting from
-            // charging a DC offset.
-            let lp_raw = dc_in + sa1 * v.modal_y1.x - sa2 * v.modal_y1.y;
-            let lp = tanh(lp_raw);
+            // Passband-normalized resonator: the raw recurrence has DC gain
+            // 1/(1 - sa1 + sa2) — huge at low cutoff + high resonance — which
+            // pinned the output to tanh and made the sweep inaudible. The b0
+            // numerator (1 - sa1 + sa2, floored at 0.02 for stability) gives
+            // the 2-pole a ~unity passband, so the log-cutoff sweep actually
+            // moves. A 2.5-knee soft limiter guards the resonator state.
+            let b0 = max(1.0 - sa1 + sa2, 0.02);
+            let lp_raw = b0 * dc_in + sa1 * v.modal_y1.x - sa2 * v.modal_y1.y;
+            let lp = 2.5 * tanh(lp_raw / 2.5);
             v.modal_y1.y = v.modal_y1.x;
             v.modal_y1.x = lp;
 
@@ -1821,7 +1831,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let u = lp * drive * 1.6;
             let u_prev = select(u, v.modal_y2.x, v.age_samples > 1u);
             v.modal_y2.x = u;
-            sample = adaa_tanh(u, u_prev) / sqrt(drive) * 0.55 * v.env_level;
+            // MIDI velocity scales the output level (mix(0.35, 1.0, vel)) on
+            // top of the envelope — pp strikes stay gentle, ff hits full level.
+            sample = adaa_tanh(u, u_prev) / sqrt(drive) * 0.55 * v.env_level * mix(0.35, 1.0, v.velocity);
             if (v.gate == 0u && v.env_level < 0.001) {
                 v.is_active = 0u;
             }
@@ -1846,9 +1858,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let ratio = foldback_ratio(base_freq, mix(0.5, 3.0, params.mallet_inharmonic));
             // Index envelope: hardness-scaled, decaying with the decay param,
             // with a 0.35*hardness floor so sustained notes keep FM color.
+            // MIDI velocity scales the index (mix(0.35, 1.0, vel)): soft
+            // strikes get a narrower, purer spectrum; hard strikes full bite.
             let tf_fm = f32(v.age_samples) / sr;
             let idx_rate = 2.0 + (1.0 - params.mallet_decay) * 10.0;
-            let idx = params.mallet_hardness * (0.35 + 5.65 * exp(-tf_fm * idx_rate));
+            let idx = params.mallet_hardness * (0.35 + 5.65 * exp(-tf_fm * idx_rate)) * mix(0.35, 1.0, v.velocity);
 
             // Modulator self-feedback: modal_y1.x is the previous modulator
             // sample. This is phase feedback, not carrier pitch drift.
@@ -1863,7 +1877,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // dead code, so the FM presets no longer collapse to a plain sine.
             v.phase_main = fract(v.phase_main + base_freq * inv_sr);
             let carrier = sin(v.phase_main * TWO_PI + idx * m_out);
-            sample = carrier * 0.50 * v.env_level;
+            // MIDI velocity scales the output level too (mix(0.35, 1.0, vel)).
+            sample = carrier * 0.50 * v.env_level * mix(0.35, 1.0, v.velocity);
             if (v.gate == 0u && v.env_level < 0.001) {
                 v.is_active = 0u;
             }

@@ -1465,23 +1465,15 @@ mod tests {
             }
             let floor = (floor_acc / floor_n as f64).max(1e-12);
             let fund_db = 10.0 * (goertzel_power(&samples, f_actual, sr) as f64 / floor).log10() as f32;
-            // P9.2b AUDIT RESULTS (measured, v=0.25, vibrato off):
-            // - Bowed +47.3 dB, Brass +57.6 dB — strongly tonal self-start
-            //   (radiation-velocity law keeps both loops well above threshold).
-            // - Clarinet +15.7 dB BUT the strongest peak sits at -143 cents
-            //   with RMS 0.0010 — the pp reed drive is MARGINAL: the loop is
-            //   noise-dominated and does not establish a stable 440 Hz oscillation.
-            // - Flute +11.9 dB at +27 cents — tonal but weak (jet pull shifts
-            //   the operating point at low breath pressure).
-            // Both winds are PRE-EXISTING model characteristics (P9.2b touched
-            // no wind code); the audit surfaces them per brief open item 6.
-            // The assertion tier documents reality: > 15 dB for the validated
-            // bowed/brass, > 10 dB for the winds, with a pitch-establishment
-            // banner when the peak is not near nominal. PROPOSED FIX (deferred
-            // pending review): lift the pp reed/jet drive so the winds
-            // self-start tonally at v=0.25.
+            // The P9.2b audit recorded marginal wind self-start (clarinet
+            // +15.7 dB at -143 cents, flute +11.9 dB) with a "deferred fix"
+            // note. The winds have since been strengthened and now lock
+            // tonally at pp (MEASURED: clarinet +55.8 dB / +3 cents, flute
+            // +20.8 dB / +1 cent at v = 0.25, vibrato off) — the stale tier
+            // is gone: all four voices hold the same > 15 dB tonal bar, and
+            // the winds additionally pin pitch within +/-35 cents.
             let wind = matches!(case.kind, InstrumentKind::Clarinet | InstrumentKind::Flute);
-            let min_db = if wind { 10.0 } else { 15.0 };
+            let min_db = 15.0;
             let pitch_note = if cents.abs() > 50.0 {
                 "  [PP MARGINAL: peak not established near nominal — see report]"
             } else {
@@ -1503,6 +1495,13 @@ mod tests {
                 "{} pianissimo not tonal: fundamental {:+.1} dB (want > {})",
                 case.name, fund_db, min_db
             );
+            if wind {
+                assert!(
+                    cents.abs() < 35.0,
+                    "{} pianissimo pitch not established: {:+.1} cents (want within +/-35)",
+                    case.name, cents
+                );
+            }
         }
     }
 
@@ -2371,18 +2370,32 @@ mod tests {
         // 128 blocks (~1.4 s): steady state + 1.47 Hz analysis resolution so
         // the strong 110 Hz fundamental cannot leak into the 55 Hz probe.
         let mut samples = Vec::with_capacity(BLOCK_SIZE * 128);
+        let mut right = Vec::with_capacity(BLOCK_SIZE * 128);
         for _ in 0..128u32 {
             engine
                 .render_block(&globals, &params, &mut voices, &mut out)
                 .expect("render_block failed");
             for i in 0..BLOCK_SIZE {
                 samples.push(out[2 * i]);
+                right.push(out[2 * i + 1]);
             }
         }
         assert!(
             samples.iter().all(|x| x.is_finite()),
             "rock guitar power chord went non-finite"
         );
+        // Right channel: the stereo bus amp (ADAA reference prev_raw.y) + the
+        // mono cab IR must keep it finite and audible.
+        assert!(
+            right.iter().all(|x| x.is_finite()),
+            "rock guitar right channel went non-finite"
+        );
+        let rms_r = (right.iter().map(|x| x * x).sum::<f32>() / right.len() as f32).sqrt();
+        assert!(
+            rms_r > 0.02,
+            "rock guitar right channel inaudible: RMS {rms_r:.4} (want > 0.02)"
+        );
+        println!("Rock guitar right channel RMS: {rms_r:.4} (want > 0.02)");
         let dc = samples.iter().sum::<f32>() / samples.len() as f32;
         assert!(
             dc.abs() < 0.005,
@@ -2454,5 +2467,117 @@ mod tests {
             rolloff_db >= 15.0,
             "cab HF fizz leak: >7 kHz band only {rolloff_db:+.1} dB below midband (want >= 15)"
         );
+    }
+
+    /// Final-polish coverage for the four preset-bank engines (12-15) at A4,
+    /// dry (ir_mix/reverb_mix forced to 0): pitch lock (+/-25 cents) and DC
+    /// cleanliness for all four; TechnoFm sideband content (non-sine); and
+    /// MIDI velocity dynamics (rms(0.9)/rms(0.25) >= 1.5) for TechnoVa +
+    /// TechnoFm (both now wire v.velocity into their output/envelope).
+    #[tokio::test]
+    async fn new_engines_pitch_and_timbre() {
+        let mut engine = match GpuSynthEngine::new().await {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("GPU unavailable in test environment, skipping: {e}");
+                return;
+            }
+        };
+        let sr = GlobalUniforms::default().sample_rate;
+        let a4 = 440.0;
+        let bank = phys_shared::bank::factory_bank();
+        let dry_preset = |prog: u8| -> InstrumentParams {
+            let p = bank.iter().find(|p| p.program == prog).expect("preset missing").params.clone();
+            let mut dry = p;
+            dry.ir_mix = 0.0;
+            dry.reverb_mix = 0.0;
+            dry
+        };
+        let rms = |w: &[f32]| (w.iter().map(|x| x * x).sum::<f32>() / w.len() as f32).sqrt();
+
+        // --- Pitch + DC for all four engines (representative presets) ---
+        struct PitchCase {
+            name: &'static str,
+            kind: InstrumentKind,
+            prog: u8,
+        }
+        let cases = [
+            PitchCase { name: "PipeOrgan", kind: InstrumentKind::PipeOrgan, prog: 38 },
+            PitchCase { name: "TechnoVa", kind: InstrumentKind::TechnoVa, prog: 108 },
+            PitchCase { name: "TechnoFm", kind: InstrumentKind::TechnoFm, prog: 120 },
+            PitchCase { name: "RockGuitar", kind: InstrumentKind::RockGuitar, prog: 60 },
+        ];
+        for case in &cases {
+            engine.upload_ir(&generate_ir(case.kind));
+            let mut samples =
+                render_note_velocity(&mut engine, case.kind, a4, 0.75, dry_preset(case.prog), 64).await;
+            if samples.len() > 2048 {
+                samples.drain(..2048);
+            }
+            assert!(
+                samples.iter().all(|x| x.is_finite()),
+                "{} rendered non-finite samples",
+                case.name
+            );
+            let dc = samples.iter().sum::<f32>() / samples.len() as f32;
+            let cents = measure_cents(&samples, a4, sr);
+            println!(
+                "{} A4: {:+.1} cents | DC {:+.5} | RMS {:.4} (want +/-25 cents, |DC| < 0.005)",
+                case.name, cents, dc, rms(&samples)
+            );
+            assert!(
+                dc.abs() < 0.005,
+                "{} carries DC {dc:+.5} (want < 0.005)",
+                case.name
+            );
+            assert!(
+                cents.abs() < 25.0,
+                "{} pitch {cents:+.1} cents out of +/-25 tolerance",
+                case.name
+            );
+        }
+
+        // --- TechnoFm sidebands: a non-sine spectrum. Preset 124 (Metallic
+        // FM, 3.0x ratio, full index) spreads strong sidebands around the
+        // carrier (440 +/- 1320k Hz, negative ones folding into the audio
+        // band). Probe the 800-4000 Hz upper band against the fundamental:
+        // a pure sine carrier would read at the numerical floor (~-80 dB),
+        // real FM sidebands sit far above it.
+        let mut fm = render_note(&mut engine, InstrumentKind::TechnoFm, a4, dry_preset(124)).await;
+        if fm.len() > 2048 {
+            fm.drain(..2048);
+        }
+        let fund = goertzel_power(&fm, a4, sr);
+        let mut upper = 0.0;
+        let mut f = 800.0;
+        while f < 4000.0 {
+            upper += goertzel_power(&fm, f, sr);
+            f += 40.0;
+        }
+        let sideband_db = 10.0 * ((upper / fund.max(1e-12)) as f64).log10() as f32;
+        println!(
+            "TechnoFm sideband band (800-4000 Hz): {sideband_db:+.1} dB rel. fundamental (want > -25: non-sine)"
+        );
+        assert!(
+            sideband_db > -25.0,
+            "TechnoFm collapsed to a sine: upper band {sideband_db:+.1} dB rel. fundamental (want > -25)"
+        );
+
+        // --- Velocity dynamics (TechnoVa + TechnoFm): the output level and
+        // envelope/index now scale with v.velocity — a 0.9 strike must be at
+        // least 1.5x the RMS of a 0.25 strike at the same pitch.
+        for (name, kind, prog) in [
+            ("TechnoVa", InstrumentKind::TechnoVa, 108u8),
+            ("TechnoFm", InstrumentKind::TechnoFm, 120u8),
+        ] {
+            let loud = render_note_velocity(&mut engine, kind, a4, 0.90, dry_preset(prog), 64).await;
+            let soft = render_note_velocity(&mut engine, kind, a4, 0.25, dry_preset(prog), 64).await;
+            let ratio = rms(&loud) / rms(&soft);
+            println!("{name} velocity dynamics: rms(0.9)/rms(0.25) = {ratio:.2} (want >= 1.5)");
+            assert!(
+                ratio >= 1.5,
+                "{name} velocity dynamics too weak: {ratio:.2} (want >= 1.5)"
+            );
+        }
     }
 }

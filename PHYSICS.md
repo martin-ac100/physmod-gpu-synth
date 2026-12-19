@@ -615,25 +615,36 @@ param block (mapped semantics, documented in `gpu_types.rs` and `bank.rs`):
 speech transient (12-cent sharp-then-settle pitch over 30 ms + chiff noise
 burst in the first 768 samples + continuous wind-noise floor), gate-driven
 speech envelope (~6 ms attack / ~3.5 ms release). No feedback loop → no DC
-blocker needed. IR: stone church body (85/260/710/1750/3400 Hz modes); presets
+blocker needed. Reed/tuba stops get a symmetric odd-harmonic bite gated on
+`organ_drawbars_b.x + organ_drawbars_b.y` (`smoothstep(0.55, 1.25, sum) ·
+0.45` — Vocal Reed 8 at 0.90 = mid bite, Tuba Mirum at 1.50 = saturated max).
+IR: stone church body (85/260/710/1750/3400 Hz modes); presets
 push reverb_mix 0.45..0.68, reverb_decay 0.85..0.93.
 
 **TechnoVa** — subtractive: 5 detuned quadratic-polyBLEP saws (`poly_saw`,
-spread = tremolo param) + sub square (`poly_square`, octave down) → 1-pole DC
-blocker (24 Hz corner; the resonator's DC gain is large at low cutoff and
-polyBLEP leaves tiny per-cycle DC — neither may accumulate) → resonant 2-pole
-LP (`y = x + 2r·cos(wc)·y1 − r²·y2`, r ≤ 0.93 → peak gain ≤ 1/(1−r²) ≈ 7.4×,
-poles inside the unit circle) with log-cutoff envelope
-(`fc = 60·240^(f_env·(0.25+tone))`, exp2 not pow per sample) → ADAA grit
-stage (bounded in (−1,1) by construction — the resonator peak cannot blow up
-the output). States: modal_y1.xyzw (LP y1/y2 + DC blocker), modal_y2.x
-(ADAA prev). Presets stay dry (ir_mix 0.0).
+spread = tremolo param) + sub square (`poly_square`, octave down), scaled to
+unity range (`osc *= 0.18` — five ±1 saws + the 0.55 sub would otherwise pin
+the chain to tanh) → 1-pole DC blocker (24 Hz corner; the resonator's DC gain
+is large at low cutoff and polyBLEP leaves tiny per-cycle DC — neither may
+accumulate) → PASSBAND-NORMALIZED resonant 2-pole LP (`b0 = max(1−sa1+sa2,
+0.02)`, `y = b0·x + 2r·cos(wc)·y1 − r²·y2`, r ≤ 0.93 — the b0 numerator gives
+the filter a ~unity passband so the log-cutoff sweep actually moves instead
+of riding the resonance peak; 2.5-knee soft limiter `2.5·tanh(raw/2.5)` guards
+the state) with log-cutoff envelope (`fc = 60·240^(f_env·(0.25+tone))`, exp2
+not pow per sample; MIDI velocity opens the sweep, `f_env·mix(0.55, 1, vel)`)
+→ ADAA grit stage (bounded in (−1,1) by construction — the resonator peak
+cannot blow up the output) with velocity-scaled output
+(`·mix(0.35, 1, vel)`). States: modal_y1.xyzw (LP y1/y2 + DC blocker),
+modal_y2.x (ADAA prev). Presets stay dry (ir_mix 0.0).
 
 **TechnoFm** — 2-op FM: sine modulator at `foldback_ratio(base, mix(0.5, 3.0,
 inharmonic))` (never past the ~5920 Hz ceiling) with a decaying index envelope
-(`hardness·(0.35 + 5.65·e^(−t·rate))` — the 0.35 floor keeps sustained bass
-fat) modulating the carrier phase; bounded phase feedback `(1 + 0.5·tremolo·
-mod_prev)` with mod_prev ∈ [−1,1] — a contraction, no runaway. Presets dry.
+(`hardness·(0.35 + 5.65·e^(−t·rate))·mix(0.35, 1, vel)` — the 0.35 floor keeps
+sustained bass fat; MIDI velocity scales both the index and the output, so pp
+strikes are purer and quieter) modulating the carrier phase; bounded phase
+feedback `(1 + 0.5·tremolo·mod_prev)` with mod_prev ∈ [−1,1] — a contraction,
+no runaway. Bell presets use TRUE inharmonic ratios (FM Bell 2.75x, Glass FM
+2.40x) — real bells are not integer harmonics of the strike tone. Presets dry.
 
 **RockGuitar** — the Electric Guitar waveguide verbatim (Thiran reads, age
 guards, damper LP, pluck/pickup taps, register T60 law) with a longer sustain

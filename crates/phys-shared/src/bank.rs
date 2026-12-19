@@ -431,9 +431,11 @@ fn hammond_organs() -> Vec<Preset> {
             p.reverb_damping = 0.38;
         }),
         mk(30, "Continental Top", CAT_HAMMOND, InstrumentKind::Organ, |p| {
-            p.organ_drawbars_a = [0.00, 0.30, 0.80, 0.90];
-            p.organ_drawbars_b = [0.70, 0.80, 0.60, 0.50];
-            p.organ_drawbar_9 = 0.85;
+            // Differentiated from Transistor Combo (29): 2' + Mixture-led
+            // upper stack with a full upper-rank set and drawbar 9.
+            p.organ_drawbars_a = [0.00, 0.00, 0.60, 1.00];
+            p.organ_drawbars_b = [0.35, 0.95, 0.85, 0.90];
+            p.organ_drawbar_9 = 1.00;
             p.organ_percussion = 0.60;
             p.organ_leslie_speed = 0.00;
             p.organ_leslie_mix = 0.00;
@@ -548,9 +550,11 @@ fn pipe_organs() -> Vec<Preset> {
             p.reverb_damping = 0.30;
         }),
         mk(39, "Vocal Reed 8", CAT_PIPE_ORGANS, InstrumentKind::PipeOrgan, |p| {
-            // Pipe-organ layout: focused 8' + 2-2/3' + 4' with no extra ranks.
+            // Pipe-organ layout: focused 8' + 2-2/3' + 4' flue stack; the
+            // upper ranks double as the REED gate (the shader smoothsteps the
+            // b.x + b.y sum into a tanh odd-harmonic bite): 0.90 -> mid bite.
             p.organ_drawbars_a = [0.00, 0.90, 0.75, 0.90];
-            p.organ_drawbars_b = [0.00; 4];
+            p.organ_drawbars_b = [0.55, 0.35, 0.00, 0.00];
             p.organ_drawbar_9 = 0.00;
             p.organ_percussion = 0.90;
             p.organ_leslie_speed = 0.00;
@@ -561,9 +565,11 @@ fn pipe_organs() -> Vec<Preset> {
             p.reverb_damping = 0.30;
         }),
         mk(40, "Tuba Mirum", CAT_PIPE_ORGANS, InstrumentKind::PipeOrgan, |p| {
-            // Tuba Mirum: the focused 8' + 2-2/3' + 4' stack at full chiff.
+            // Tuba Mirum: the focused 8' + 2-2/3' + 4' stack at full chiff;
+            // the reed-gate sum (b.x + b.y = 1.75) saturates smoothstep ->
+            // maximum reed bite.
             p.organ_drawbars_a = [0.00, 1.00, 0.85, 1.00];
-            p.organ_drawbars_b = [0.00; 4];
+            p.organ_drawbars_b = [0.85, 0.65, 0.25, 0.00];
             p.organ_drawbar_9 = 0.00;
             p.organ_percussion = 1.00;
             p.organ_leslie_speed = 0.00;
@@ -574,8 +580,10 @@ fn pipe_organs() -> Vec<Preset> {
             p.reverb_damping = 0.32;
         }),
         mk(41, "Soft Revelation", CAT_PIPE_ORGANS, InstrumentKind::PipeOrgan, |p| {
-            // Soft Revelation uses the same sparse 8' + 4' flute registration.
-            p.organ_drawbars_a = [0.00, 0.95, 0.55, 0.00];
+            // Differentiated from Chapel Flute Choir (37): a 16'+8'+4' soft
+            // revelation register (the old identical 8'+4' copy made the two
+            // presets indistinguishable).
+            p.organ_drawbars_a = [0.45, 0.85, 0.20, 0.00];
             p.organ_drawbars_b = [0.00; 4];
             p.organ_drawbar_9 = 0.00;
             p.organ_percussion = 0.10;
@@ -1448,9 +1456,11 @@ fn techno_fm() -> Vec<Preset> {
             p.reverb_damping = 0.45;
         }),
         mk(122, "FM Bell", CAT_TECHNO_FM, InstrumentKind::TechnoFm, |p| {
+            // True inharmonic bell: 2.75x modulator ratio (real bells are not
+            // integer harmonics of the strike tone).
             p.mallet_hardness = 0.85;
             p.mallet_decay = 0.75;
-            p.mallet_inharmonic = 1.00;
+            p.mallet_inharmonic = 0.90;
             p.mallet_tremolo = 0.35;
             p.ir_mix = 0.0;
             p.reverb_mix = 0.24;
@@ -1490,9 +1500,11 @@ fn techno_fm() -> Vec<Preset> {
             p.reverb_damping = 0.42;
         }),
         mk(126, "Glass FM", CAT_TECHNO_FM, InstrumentKind::TechnoFm, |p| {
-            p.mallet_hardness = 0.75;
+            // Glassy 2.40x inharmonic ratio with mellow hardness — a soft
+            // glass shimmer rather than an industrial clang.
+            p.mallet_hardness = 0.62;
             p.mallet_decay = 0.80;
-            p.mallet_inharmonic = 1.00;
+            p.mallet_inharmonic = 0.76;
             p.mallet_tremolo = 0.25;
             p.ir_mix = 0.0;
             p.reverb_mix = 0.26;

@@ -32,8 +32,8 @@ Real physics models, not samples or subtractive synthesis — see
 | 11 | Glockenspiel | Free-free bar modes (1 : 2.756 : 5.404 : 8.933) |
 | 12 | Harp | Plucked waveguide + 3 fixed soundboard resonances (bridge-force coupled) |
 | 13 | Pipe Organ | Additive flue/reed stops with flue spectral tilt + speech chiff + wind noise (preset bank engine) |
-| 14 | Techno VA Synth | 5x polyBLEP supersaw + sub square + DC-blocked resonant 2-pole LP with log-cutoff env + ADAA grit (preset bank engine) |
-| 15 | Techno FM Synth | 2-op FM with decaying index envelope + bounded phase feedback (preset bank engine) |
+| 14 | Techno VA Synth | 5x polyBLEP supersaw + sub square + DC-blocked passband-normalized resonant 2-pole LP with velocity-keyed log-cutoff env + ADAA grit (preset bank engine) |
+| 15 | Techno FM Synth | 2-op FM with velocity-scaled decaying index envelope + bounded phase feedback; true inharmonic bell ratios (preset bank engine) |
 | 16 | Rock Guitar | Bright humbucker KS waveguide + shared Marshall Plexi bus crunch (fx_mix) + 4x12 Greenback cab IR (preset bank engine) |
 
 Voices are **multi-timbral**: the instrument is stamped at note allocation, so
