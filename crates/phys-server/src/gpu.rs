@@ -11,7 +11,7 @@ pub const FX_WGSL: &str = include_str!("../shaders/fx_mix.wgsl");
 const VOICE_STATE_BYTES: u64 = (MAX_VOICES * std::mem::size_of::<VoiceState>()) as u64;
 const STEREO_OUT_BYTES: u64 = (BLOCK_SIZE * 2 * std::mem::size_of::<f32>()) as u64;
 const FDN_BYTES: u64 = (8 * FDN_LEN * std::mem::size_of::<f32>()) as u64;
-const FX_STATE_BYTES: u64 = std::mem::size_of::<FxState>() as u64; // FxState: write_pos + rotor_phase + 2 pads + 8 FDN damping states + Leslie motor states + stereo master-DC-blocker state (80 B)
+const FX_STATE_BYTES: u64 = std::mem::size_of::<FxState>() as u64; // FxState: write_pos + rotor_phase + stereo Leslie crossover LP state + 8 FDN damping states + Leslie motor states + stereo master-DC-blocker state (80 B)
 
 /// GPU physical modeling engine: two-pass wgpu/Vulkan compute pipeline.
 ///

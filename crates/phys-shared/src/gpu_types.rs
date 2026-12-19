@@ -36,7 +36,7 @@ impl InstrumentKind {
             Self::Organ => "Hammond B3 Organ (9-Drawbar + Percussion + Doppler Leslie)",
             Self::BowedStrings => "Bowed Strings (Stick-Slip Friction + Body IR)",
             Self::Brass => "Brass (Lip-Reed Valve + Bore Waveguide)",
-            Self::Mallet => "Mallet Percussion (4-Mode Modal Bank + Vibraphone Motor)",
+            Self::Mallet => "Mallet Percussion (8-Mode Modal Bank + Vibraphone Motor)",
             Self::Clarinet => "Clarinet (Single-Reed Jet + Closed-Open Bore)",
             Self::Flute => "Flute (Air Jet + Open Bore)",
             Self::Timpani => "Timpani (Membrane Modes + Air Boom)",
@@ -316,10 +316,11 @@ impl Default for VoiceState {
     }
 }
 
-/// FX ring write state shared with `fx_mix.wgsl` (64 bytes, 16-byte aligned).
+/// FX ring write state shared with `fx_mix.wgsl` (80 bytes, 16-byte aligned).
 /// Mirrors the WGSL `FxState` struct: write cursor into `fx_history`, the Leslie
-/// rotor phases (revolutions, integrated per block), the 8 FDN reverb channel
-/// damping 1-pole states carried across blocks (P6: 4 -> 8 channels), and the
+/// rotor phases (revolutions, integrated per block), the stereo 800 Hz Leslie
+/// crossover LP states (leslie_lp_l/r — the DRUM lowpass carried across blocks),
+/// the 8 FDN reverb channel damping 1-pole states (P6: 4 -> 8 channels), and the
 /// P7 ballistic dual-rotor Leslie motor speeds (horn + drum).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -329,11 +330,17 @@ pub struct FxState {
     /// shader (thread 0) — phase integration, not speed*absolute_time, so speed
     /// changes slew smoothly and f32 precision never degrades with uptime.
     pub rotor_phase: f32,
-    pub _p1: u32,
-    pub _p2: u32,
+    /// Leslie 800 Hz crossover: stereo 1-pole LP state of the DRUM rotor output,
+    /// carried across blocks (fx_mix replays it deterministically every block;
+    /// zeroed whenever the crossover is inactive). Occupies the former _p1/_p2
+    /// pad slots — the 16-byte gap before `damp` is structural (vec4 alignment),
+    /// so the f32 pair mirrors it exactly.
+    pub leslie_lp_l: f32,
+    pub leslie_lp_r: f32,
     /// FDN damping states for channels 0-7 (damp[0..4] and damp[4..8] are the
     /// two vec4s mirrored in WGSL as damp_a / damp_b, at offset 16 — the WGSL
-    /// vec4 alignment forces the pad, which _p2 mirrors explicitly).
+    /// vec4 alignment forces the pad, which the leslie_lp pair at offsets
+    /// 8/12 fills explicitly).
     pub damp: [f32; 8],
     /// P7 ballistic Leslie motor speeds (revolutions/sec), slewed toward the
     /// target once per block — motor inertia, not an instant speed jump.
@@ -357,8 +364,8 @@ impl Default for FxState {
         Self {
             write_pos: 0,
             rotor_phase: 0.0,
-            _p1: 0,
-            _p2: 0,
+            leslie_lp_l: 0.0,
+            leslie_lp_r: 0.0,
             damp: [0.0; 8],
             horn_speed: 0.0,
             drum_speed: 0.0,

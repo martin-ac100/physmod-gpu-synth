@@ -302,8 +302,21 @@ harmonics, key click, tonewheel leakage; Leslie rotary speaker.
   `drum_phase` — wrapped, so f32 precision never degrades with uptime).
 - Per rotor: modulated stereo delays (horn 64±48, drum 48±36 samples,
   fractional reads of the dry history ring) + AM (horn 0.62±0.38 at its angle,
-  drum 0.70±0.30). Horn/drum outputs summed 0.6/0.4 — two decorrelated Doppler
-  sources beat into the classic rotary chorus.
+  drum 0.70±0.30). Summed 0.6/0.4 — two decorrelated Doppler sources beat into
+  the classic rotary chorus.
+- **800 Hz horn/drum crossover** (real Leslies: the treble horn radiates the
+  highs, the bass drum owns the lows): the horn path is highpassed with a
+  1-sample difference `rot(s) − rot(s−1)` — state-free, and exact across block
+  boundaries because `rot(s−1)` is the TRUE previous sample (ring underflow at
+  s=0 resolves to the correct `fx_history` slot). The drum path is lowpassed
+  with a stereo 1-pole at 800 Hz (`a_xo = exp(−2π·800/sr)` ≈ 0.9006 @ 48 kHz),
+  carried across blocks in `fx_state.leslie_lp_l/r` (former `_p1/_p2` pad slots,
+  FxState stays 80 B) and recomputed deterministically every block by
+  `drum_lp_state` — the same recompute-from-scratch pattern as the FDN damping
+  replay, so no cross-thread workgroup storage is needed (all 14 KB of it is
+  live until phase 4). Thread 0 saves the end-of-block LP state before the
+  motor-speed update (matching phase 3's block-start inputs exactly); the
+  state is zeroed whenever the crossover is inactive.
 - Target speed: `mix(0.8, 6.8, organ_leslie_speed + mod_wheel)` Hz.
 
 ## 4. Bowed Strings — Violin/Cello (`instrument == 3`)
@@ -638,7 +651,16 @@ body coloration, not a per-note filter).
   Bowed +47.3 dB / −3.0¢ unchanged. Side effect: wind pp levels now sit
   close to sustained (pp/ff ≈ 1.2–1.6×) — the boosts lift the whole limit
   cycle, not just the bootstrap.
-- **Modal hoist + ADAA preamp + tonewheel foldback (this run):** suite 45/45
+- **Leslie 800 Hz crossover (this run):** suite 46/46 (incl. MIDI wire-format
+  test); `verify_wgsl_16_byte_alignment` green — FxState still 80 B with the
+  f32 `leslie_lp_l/r` pair mirroring the former `_p1/_p2` pad slots at
+  offsets 8/12; naga SPV OK phys_synth 17189 / fx_mix 5373 words. Piano bus
+  BIT-IDENTICAL (DC +0.00089, peak 0.2271 — the crossover is organ-gated,
+  zero drift elsewhere); FDN saturation 0/131072 (the `fdn_d` arrays stay
+  untouched — they are still live until the phase-4 thread-0 replay);
+  thread-0 end-state replay uses block-start motor inputs, so the LP state
+  cascades bit-exactly across blocks.
+- **Modal hoist + ADAA preamp + tonewheel foldback (opt package):** suite 45/45
   with piano baselines BIT-IDENTICAL (the hoist is formula-identical; no
   dedicated modal physics tests exist — `all_instruments_render_finite_and_
   audible` + `multi_timbral_voice_stamps_dominate_globals` cover the four

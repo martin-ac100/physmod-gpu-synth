@@ -80,7 +80,7 @@ impl SynthShared {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
-    info!("Starting GPU Physical Modeling Synth v2 (6 Instruments) on ws://127.0.0.1:9001/ws");
+    info!("Starting GPU Physical Modeling Synth v2 (12 Instruments) on ws://127.0.0.1:9001/ws");
 
     let shared = Arc::new(SynthShared::new());
     let (cmd_tx, cmd_rx) = mpsc::channel::<SynthCommand>();

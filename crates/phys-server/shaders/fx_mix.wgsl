@@ -15,7 +15,8 @@
 //           (Householder-class, Walsh/Hadamard fast transform) mixer,
 //           writes the FDN delay lines (future-block slots), and computes the stereo
 //           reverb tap -> reverb_tmp.
-//   Phase 3 (all threads): FIR convolution + Doppler Leslie -> sig_tmp.
+//   Phase 3 (all threads): FIR convolution + Doppler Leslie + 800 Hz horn/drum
+//           crossover -> sig_tmp.
 //   Phase 4 (all threads): output mix + tanh -> stereo_out; thread 0 advances fx_state.
 //
 // Correctness notes:
@@ -23,9 +24,10 @@
 //   mask+1 (16384 / 8192) divides 2^32.
 // - FDN delay-line reads (previous slots) and writes (current slots) never overlap;
 //   the damping-state replay is deterministic and identical across threads.
-// - fx_state (write_pos + rotor_phase + 8 damping states + Leslie motor states)
-//   is read by every thread (write_pos/damp/rotor states at the top, rotor
-//   angles + speeds in phase 3) and written by thread 0 only, after a final barrier.
+// - fx_state (write_pos + rotor_phase + leslie_lp crossover state + 8 damping
+//   states + Leslie motor states) is read by every thread (write_pos/damp/rotor
+//   states at the top, rotor angles + speeds + leslie_lp in phase 3) and
+//   written by thread 0 only, after a final barrier.
 
 const TWO_PI: f32 = 6.28318530718;
 const IR_LEN: u32 = 256u;
@@ -129,18 +131,20 @@ struct InstrumentParams {
     reverb_damping: f32,
 };
 
-// 64 bytes, 16-aligned: write cursor into fx_history + HORN rotor phase
-// (revolutions, integrated per block) + 2 u32 pads (16 bytes), the 8 FDN
-// channel damping 1-pole states as two vec4s (offsets 16 and 32, matching
-// Rust damp[0..8]), then the P7 ballistic Leslie motor speeds (horn/drum,
-// rev/s) + drum phase + tail pad.
+// 80 bytes, 16-aligned: write cursor into fx_history + HORN rotor phase
+// (revolutions, integrated per block) + the stereo 800 Hz Leslie crossover LP
+// states (leslie_lp_l/r — the DRUM lowpass carried across blocks; they occupy
+// the former _p1/_p2 pad slots at offsets 8/12), the 8 FDN channel damping
+// 1-pole states as two vec4s (offsets 16 and 32, matching Rust damp[0..8]),
+// then the P7 ballistic Leslie motor speeds (horn/drum, rev/s) + drum phase +
+// tail pad + the stereo master DC blocker state (offsets 64-79).
 // NOTE: scalar padding, NOT vec3 — naga gives vec3 a 16-byte align+size, which
 // would desync the struct from the Rust mirror.
 struct FxState {
     write_pos: u32,
     rotor_phase: f32,
-    _p1: u32,
-    _p2: u32,
+    leslie_lp_l: f32,
+    leslie_lp_r: f32,
     damp_a: vec4<f32>,
     damp_b: vec4<f32>,
     horn_speed: f32,
@@ -189,6 +193,29 @@ fn read_hist_linear(pos: u32, wpos0: u32, delay: f32) -> vec2<f32> {
     let a = read_hist(pos - d0, wpos0);
     let b = read_hist(pos - d0 - 1u, wpos0);
     return mix(a, b, frac);
+}
+
+// Leslie 800 Hz crossover: replay the block's DRUM rotor output through a
+// stereo 1-pole lowpass, returning the LP state after sample j_max (inclusive).
+// Deterministic recompute-from-scratch — the same pattern as the FDN
+// damping-state replay: drum(j) is rebuilt from the block-start rotor state
+// with the IDENTICAL formula used by the phase-3 drum read, so every thread
+// lands on the same state after the same number of steps and NO cross-thread
+// workgroup storage is needed (all 14 KB of it is live until phase 4).
+// a_xo = exp(-2*pi*800/sr) ~= 0.9006 @ 48 kHz -> -3 dB at 800 Hz.
+fn drum_lp_state(seed: vec2<f32>, ds: f32, wpos0: u32, j_max: u32, sr: f32) -> vec2<f32> {
+    let a_xo = exp(-TWO_PI * 800.0 / sr);
+    var lp = seed;
+    for (var j = 0u; j <= j_max; j++) {
+        let aj = TWO_PI * (fx_state.drum_phase + ds * (f32(j) / sr));
+        let dl = 48.0 + 36.0 * sin(aj + 1.7);
+        let dr = 48.0 + 36.0 * cos(aj + 1.7);
+        let wpos = wpos0 + j;
+        let dml = read_hist_linear(wpos, wpos0, dl).x * (0.70 + 0.30 * sin(aj));
+        let dmr = read_hist_linear(wpos, wpos0, dr).y * (0.70 + 0.30 * cos(aj));
+        lp += (1.0 - a_xo) * (vec2<f32>(dml, dmr) - lp);
+    }
+    return lp;
 }
 
 @compute @workgroup_size(256, 1, 1)
@@ -329,21 +356,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Doppler + brighter beaming AM, the drum the broader slow AM. Speed is
     // integrated per block from the ballistic state — never speed*absolute
     // wall time, which teleported the rotor on speed changes.
+    // 800 Hz CROSSOVER: a real Leslie's treble horn radiates the highs while
+    // the bass drum owns the lows — the horn path is highpassed with a
+    // 1-sample difference (state-free, and exact across block boundaries:
+    // rot(s-1) is the TRUE previous sample; at s=0 the ring underflow
+    // resolves to the correct fx_history slot), the drum path is lowpassed
+    // with the stereo 1-pole carried in fx_state.leslie_lp_l/r (deterministic
+    // replay, see drum_lp_state). Fundamentals reach the output through the
+    // drum LP + the dry/IR signal; the horn adds the Doppler sparkle.
     if (globals.instrument == 2u && params.organ_leslie_mix > 0.01) {
         let hs = fx_state.horn_speed;
         let ds = fx_state.drum_speed;
         let angle_h = TWO_PI * (fx_state.rotor_phase + hs * (f32(s) / sr));
-        let angle_d = TWO_PI * (fx_state.drum_phase + ds * (f32(s) / sr));
         let d_l = 64.0 + 48.0 * sin(angle_h);
         let d_r = 64.0 + 48.0 * cos(angle_h);
-        let d_l2 = 48.0 + 36.0 * sin(angle_d + 1.7);
-        let d_r2 = 48.0 + 36.0 * cos(angle_d + 1.7);
         let rot_l = read_hist_linear(wpos, wpos0, d_l).x * (0.62 + 0.38 * sin(angle_h));
         let rot_r = read_hist_linear(wpos, wpos0, d_r).y * (0.62 + 0.38 * cos(angle_h));
-        let drum_l = read_hist_linear(wpos, wpos0, d_l2).x * (0.70 + 0.30 * sin(angle_d));
-        let drum_r = read_hist_linear(wpos, wpos0, d_r2).y * (0.70 + 0.30 * cos(angle_d));
-        let les_l = rot_l * 0.60 + drum_l * 0.40;
-        let les_r = rot_r * 0.60 + drum_r * 0.40;
+        // Horn highs: difference highpass — rot at the PREVIOUS sample.
+        let angle_hp = TWO_PI * (fx_state.rotor_phase + hs * ((f32(s) - 1.0) / sr));
+        let rot_l_prev = read_hist_linear(wpos - 1u, wpos0, 64.0 + 48.0 * sin(angle_hp)).x * (0.62 + 0.38 * sin(angle_hp));
+        let rot_r_prev = read_hist_linear(wpos - 1u, wpos0, 64.0 + 48.0 * cos(angle_hp)).y * (0.62 + 0.38 * cos(angle_hp));
+        // Drum lows: stereo 1-pole LP at 800 Hz, replayed from the carried state.
+        let drum_low = drum_lp_state(vec2<f32>(fx_state.leslie_lp_l, fx_state.leslie_lp_r), ds, wpos0, s, sr);
+        let les_l = (rot_l - rot_l_prev) * 0.60 + drum_low.x * 0.40;
+        let les_r = (rot_r - rot_r_prev) * 0.60 + drum_low.y * 0.40;
         sig_l = mix(sig_l, les_l, params.organ_leslie_mix);
         sig_r = mix(sig_r, les_r, params.organ_leslie_mix);
     }
@@ -399,6 +435,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         fx_state.write_pos = (wpos0 + BLOCK_N) & FX_RING_MASK;
         fx_state.damp_a = dpf;
         fx_state.damp_b = dpfb;
+        // Leslie crossover LP state: replay the WHOLE block's drum through the
+        // 800 Hz 1-pole (identical deterministic replay as phase 3) and carry
+        // the end state. Must run BEFORE the motor-speed update below so the
+        // replay uses the block-start drum_speed, matching phase 3 exactly.
+        // Zeroed whenever the crossover is inactive, so a later organ note
+        // starts from a clean state.
+        if (globals.instrument == 2u && params.organ_leslie_mix > 0.01) {
+            let lp_end = drum_lp_state(
+                vec2<f32>(fx_state.leslie_lp_l, fx_state.leslie_lp_r),
+                fx_state.drum_speed, wpos0, BLOCK_N - 1u, sr);
+            fx_state.leslie_lp_l = lp_end.x;
+            fx_state.leslie_lp_r = lp_end.y;
+        } else {
+            fx_state.leslie_lp_l = 0.0;
+            fx_state.leslie_lp_r = 0.0;
+        }
         // P7 ballistic Leslie motors: slew the horn/drum speeds toward the
         // target (motor inertia — real Leslie transitions take seconds). The
         // horn rotor is lighter (slews 1.3x faster than the drum). Phases are
