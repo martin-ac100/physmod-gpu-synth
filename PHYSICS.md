@@ -24,8 +24,8 @@ Two compute passes per 256-sample block (5.33 ms @ 48 kHz):
    **Register-split string bank (P9.3):** the grand piano voice runs 1–3
    physically coupled waveguides inside its own delay slice (monochord /
    bichord / trichord by register — `2047u` / `1023u` / `511u` sub-lines via
-   `read_delay_thiran_masked`), bridge-coupled by a conservative diffusion
-   term; see section 1 (Grand Piano).
+   `read_delay_thiran_masked`), bridge-coupled by a period-normalized
+   passive Weinreich drain; see section 1 (Grand Piano).
 2. **`fx_mix.wgsl`** — FX pass. One workgroup of 256 threads, one thread per
    sample: dry mixdown (index-based pan), 256-tap FIR convolution (2048 for
    piano), 8-channel FDN reverb, Doppler Leslie, tanh output.
@@ -80,18 +80,28 @@ in-loop HF damping, felt hammer, register level correction):**
   `write_pos` is masked per line (`& 2047u` / `& 1023u` / `& 511u`) so every
   line gets one write per sample. String B/C loop state lives in
   `modal_y1`/`modal_y2` as `[thiran_y_prev, ap1_state, ap2_state, in-loop LP state]`.
-- **Weinreich bridge coupling (P9.3):** the strings are passively coupled at
-  the bridge by a CONSERVATIVE diffusion term `v_br_k = eps·(d_k − mean(neighbour d_k))`,
-  `eps = 0.0003`, subtracted from each string before decay. `SUM(v_br) = 0`
-  exactly — energy sloshes between the strings (sympathetic unison beating)
-  with zero net drain. (The dissipative reading — subtract `eps·Σlp` from every
-  string — was MEASURED to drain ~3%/cycle at A5 and collapse T60 from 4.23 s
-  to 0.16 s; the diffusion form is the physically correct passive coupling.)
-  The monochord has no coupling term (a self term would drain eps/sample and
-  kill the 11 s bass T60 budget). Unison detune (`piano_detune_cents`: middle
-  string at nominal, outers ±) plus asymmetric strike scaling (1.0, 0.96, 1.03
-  — the hammer loads the strings unevenly) produce the coupled-unison beating
-  the old synthetic `unison_glow` sines faked.
+- **Weinreich bridge coupling (passive, period-normalized):** the unison
+  strings share one bridge, which radiates the SUM of their waves: one drain
+  `v_br = eps_br·(lp_a + lp_b + lp_c)` is subtracted from EVERY string before
+  its loop gain, with `eps_br = (1 − g_prompt)/n_str` and
+  `g_prompt = t60_loop_gain(0.45·t60, p_A, sr)`. The bridge-SUM mode decays
+  at the fast PROMPT rate (per-rotation gain `g·g_prompt`), while out-of-phase
+  unison modes cancel at the bridge (sum ≈ 0 → v_br ≈ 0) and ring at the FULL
+  hold T60 — the eigenvalue-1 aftersound mode: two-stage piano decay.
+  STRICTLY PASSIVE at all frequencies — the coupling matrix `I − eps_br·1·1ᵀ`
+  has eigenvalues 1 ((n_str−1)-fold, orthogonal to the sum) and
+  `1 − n_str·eps_br = g_prompt ∈ (0, 1)` — no magnitude compensation needed.
+  (History: the P9.3 conservative diffusion form `eps·(d_k − mean(neighbours))`
+  conserved energy but radiated NOTHING — every partial kept ONE decay rate;
+  an earlier per-SAMPLE drain subtracted `2·eps` EVERY sample and was MEASURED
+  to collapse T60 from 4.23 s to 0.16 s at A5. `g_prompt` is a per-ROTATION
+  gain, orders of magnitude gentler.) The monochord has no coupling
+  (`eps_br = 0` — the bass T60 budget is untouched). Unison detune
+  (`piano_detune_cents`: middle string at nominal, outers ±) plus asymmetric
+  strike scaling (1.0, 0.96, 1.03 — the hammer loads the strings unevenly)
+  produce the coupled-unison beating the old synthetic `unison_glow` sines
+  faked. NOTE: the output tap IS the bridge sum, so the aftersound mode
+  cancels at the tap — MEASURED T60 is prompt-dominated (~0.31× hold).
 - Waveguide per string: Thiran round-trip delay, `period_target = sr/f_k`
   (per-string detuned frequency), minus phase-delay compensation at f0 for the
   2× dispersion all-pass AND the in-loop damping LP (`tau_comp` adds
@@ -158,39 +168,47 @@ in-loop HF damping, felt hammer, register level correction):**
 - Radiation: 2048-tap procedural spruce soundboard IR (5 modal decays tuned to
   ring across the full 43 ms window) in the FX pass.
 
-**Measured baseline (treble fix, dry, v = 0.9, 14336-sample window after
-the 2048-sample exciter drop):**
+**Measured baseline (Weinreich bridge coupling, dry, v = 0.9, 14336-sample
+window after the 2048-sample exciter drop):**
 
 | Register | Pitch | RMS | DC |
 |---|---|---|---|
 | Monochord E1 (41.20 Hz) | −1.0¢ | 0.0527 | −0.00032 |
-| Bichord C2 (65.41 Hz) | +0.0¢ | 0.0774 | +0.00072 |
-| Trichord A4 (440.0 Hz) | +1.0¢ | 0.0952 | −0.00084 |
-| Trichord A5 (880.0 Hz) | +1.0¢ | 0.0745 | −0.00133 |
-| Trichord C6 (1046.5 Hz) | +1.0¢ | 0.0663 | −0.00141 |
-| Trichord C7 (2093.0 Hz) | +2.0¢ | 0.0367 | −0.00212 |
+| Bichord C2 (65.41 Hz) | +0.0¢ | 0.0614 | −0.00016 |
+| Trichord A4 (440.0 Hz) | +1.0¢ | 0.0669 | −0.00216 |
+| Trichord A5 (880.0 Hz) | +1.0¢ | 0.0503 | −0.00268 |
+| Trichord C6 (1046.5 Hz) | +1.0¢ | 0.0445 | −0.00274 |
+| Trichord C7 (2093.0 Hz) | +3.0¢ | 0.0236 | −0.00304 |
 
-Register balance (`piano_register_loudness_balance`): C6 = 0.70× A4,
-C7 = 0.385× A4 (floor 0.35× — pre-treble-fix A5 sat at 0.0071, i.e. 0.06×
-A4: the fixed-width pulse's spectral null landed ON the fundamental).
-Spectral decay (A4, `piano_harmonics_decay_faster_than_fundamental`,
-128-block baseline, unison detune zeroed for a clean eigenmode measurement —
-the default 1.4¢ detune beats the 8th harmonics at ~5.7 Hz against the 85 ms
-Goertzel windows): fundamental +4.6 dB vs 8th harmonic (3522 Hz) +19.7 dB —
-differential +15.0 dB (test requires ≥ 6 dB). Release (A4, gate = 0):
-sustained RMS 0.1071, deactivated 133 ms after note-off, tail RMS 0.0. T60:
-A1 8.90 s / A5 1.40 s (hold targets 11.41 / 4.39 s at damping 0.25 →
-×1.0375; the in-loop LP and bridge coupling add loss beyond the fundamental-
-only T60 law; register ordering A1 > 1.8×A5 holds — A5's 1.40 s is partly a
-beat-phase artifact of the two-window estimator against the ~3 Hz unison
-beating). The bass LEVEL GAP stays closed: E1 0.0061 → 0.0527 (8.6×).
+Register balance (`piano_register_loudness_balance`): C6 = 0.665× A4,
+C7 = 0.353× A4 (floor 0.35× — thin margin after the bridge-sum prompt drain;
+pre-treble-fix A5 sat at 0.0071, i.e. 0.06× A4: the fixed-width pulse's
+spectral null landed ON the fundamental). Spectral decay (A4,
+`piano_harmonics_decay_faster_than_fundamental`, 128-block baseline, unison
+detune zeroed for a clean eigenmode measurement — the default 1.4¢ detune
+beats the 8th harmonics at ~5.7 Hz against the 85 ms Goertzel windows):
+fundamental +14.6 dB vs 8th harmonic (3522 Hz) +30.8 dB — differential
++16.2 dB (test requires ≥ 6 dB; the bridge drain is frequency-flat, so the
+in-loop LP differential is unchanged). Release (A4, gate = 0): sustained RMS
+0.0798, deactivated 48 ms after note-off, tail RMS 0.0. T60: A1 3.11 s /
+A5 1.98 s — the bridge drain MULTIPLIES the bridge-sum mode's decay, so the
+MEASURED T60 (the output IS the bridge sum) collapses to ~0.31× the hold
+target (11.41 / 4.39 s at damping 0.25 → ×1.0375) at EVERY register;
+register ordering A1 > 1.4×A5 holds (MEASURED 1.57×; the old 1.8× floor was
+calibrated against the single-rate diffusion decay). Velocity dynamics
+(`piano_velocity_brightness_and_dynamics`, dry A4): pp (v = 0.25) RMS 0.0209
+/ ff (v = 0.9) 0.0669 = 3.20× (floor 2.5×); upper-harmonic (k = 4..8) /
+fundamental power 0.00002 pp vs 0.00054 ff (felt velocity brightening);
+±1.0¢ at both extremes. The bass LEVEL GAP stays closed: E1 0.0061 → 0.0527
+(8.6×).
 
 **Known approximations:** the hammer is a prescribed exciter, not a two-mass
 contact simulator (Weinreich is modeled through pulse width + contact damping,
 not integrated contact dynamics); the in-loop LP is a voicing pole, not a
-measured string-loss curve; the coupling coefficient eps = 0.0003 is a
-first-principles guess (conservative by construction, so it cannot destabilize
-the bank).
+measured string-loss curve; the bridge coupling is an idealized perfect-sum
+drain (the real bridge couples the strings partially — the eigenvalue-1
+aftersound mode cancels exactly at the sum output tap); the 0.45 prompt-split
+factor is a voicing choice, not a measured two-stage decay curve.
 
 ## 2. Electric Guitar (`instrument == 1`)
 
@@ -524,16 +542,19 @@ body coloration, not a per-note filter).
 
 ## Measured verification results (latest run)
 
-- **Pitch (dry, ±25¢ threshold):** Piano −2.0..+1.0¢, Guitar 0.0¢, Bowed +1.0¢,
+- **Pitch (dry, ±25¢ threshold):** Piano −1.0..+3.0¢, Guitar 0.0¢, Bowed +1.0¢,
   Brass +4.0¢, Brass C6 +3.0¢, Clarinet +4¢, Flute −18¢, Harp 0.0¢ — all pass.
 - **Spectral purity (thresholds: fundamental > 15 dB, 2nd harmonic > 3 dB,
   DC < 0.005):** Bowed A4 — fundamental +36.7 dB, harmonics 2–8 +54.2 dB,
   DC −0.00007. Brass A4 — fundamental +52.3 dB, harmonics 2–8 +50.8 dB,
   2nd harmonic +34.8 dB, DC +0.00025.
-- **Piano spectral decay + register balance (harpsichord + treble fix):** A4
-  8th harmonic decays +15.0 dB faster than the fundamental (128-block
-  baseline, test requires ≥ 6 dB); C6/C7 hold 0.70×/0.385× of the A4 RMS
-  (floor 0.35×); E1 RMS 0.0061 → 0.0527; all registers |DC| < 0.005.
+- **Piano spectral decay + register balance (harpsichord + treble fix +
+  Weinreich bridge coupling):** A4 8th harmonic decays +16.2 dB faster than
+  the fundamental (128-block baseline, test requires ≥ 6 dB); C6/C7 hold
+  0.665×/0.353× of the A4 RMS (floor 0.35×); E1 RMS 0.0061 → 0.0527; all
+  registers |DC| < 0.005. Velocity dynamics: pp/ff RMS ratio 3.20× (floor
+  2.5×), upper/fund 0.00002 vs 0.00054 (ff brighter). T60 (bridge-sum
+  prompt-dominated): A1 3.11 s / A5 1.98 s, ordering > 1.4× holds.
 - **Brass register stability:** 220–1318 Hz all sustain (late RMS 0.227–
   0.239) with clean f0/2f0 spectra locked at every pitch — no parasitic
   capture, no subharmonic collapse.

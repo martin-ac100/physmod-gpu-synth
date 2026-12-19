@@ -354,13 +354,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             //   - A0..G#1 (< 52 Hz): 1 monochord string, full 2048-tap line (mask 2047u)
             //   - A1..G#2 (52..105): 2 bichord strings, two 1024-tap lines (mask 1023u)
             //   - A2..C8  (>= 105):  3 trichord strings, three 512-tap lines (mask 511u)
-            // Strings are passively coupled at the bridge with a CONSERVATIVE
-            // diffusion term: v_br_k = eps * (d_k - mean(neighbour d_k)), so
-            // SUM(v_br) = 0 exactly — energy sloshes between the strings
-            // (sympathetic unison beating) with zero net drain (Weinreich
-            // bridge coupling). The monochord has NO coupling term (a self
-            // term would drain eps/sample and destroy the bass 11 s T60
-            // budget). Unison detune
+            // Strings are passively coupled at the bridge with a PERIOD-
+            // NORMALIZED WEINREICH term: one drain v_br = eps_br * (lp_a +
+            // lp_b + lp_c) is subtracted from EVERY string, so the bridge-
+            // SUM mode decays at the fast prompt rate while out-of-phase
+            // unison modes cancel at the bridge and ring at the full hold
+            // T60 (two-stage decay: prompt + long aftersound). The monochord
+            // has NO coupling (eps_br = 0 — the bass 11 s T60 budget is
+            // untouched). Unison detune
             // (piano_detune_cents) + asymmetric strike scaling (1.0, 0.96, 1.03
             // — the hammer does not load all strings identically) reproduce the
             // coupled-unison beating the old synthetic unison_glow sines faked.
@@ -500,16 +501,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // release branch is untouched.
             let t60_hold = mix(11.0, 2.2, reg) * (1.15 - params.piano_string_damping * 0.45);
             let t60 = select(mix(0.22, 0.08, reg), t60_hold, v.gate == 1u);
-            // P9.3 bridge coupling coefficient (Weinreich): fractional energy
-            // exchange each string has with its unison neighbours. CONSERVATIVE
-            // diffusion form — v_br_k = eps * (d_k - mean(neighbours)) — so
-            // SUM(v_br) = 0 exactly: energy sloshes between the strings
-            // (sympathetic unison beating) with ZERO net drain. The brief's
-            // literal "subtract eps*sum(lp) from every string" is DISSIPATIVE
-            // (MEASURED: 2*eps per sample = ~3%/cycle drain at A5 collapsed
-            // T60 from 4.23 s to 0.16 s) — the diffusion form is the physically
-            // correct passive-coupling reading.
-            let eps = 0.0003;
+            // PERIOD-NORMALIZED PASSIVE WEINREICH BRIDGE COUPLING. The unison
+            // strings share one bridge, which radiates the SUM of their waves:
+            // one term v_br = eps_br * (lp_a + lp_b + lp_c), subtracted from
+            // EVERY string, makes the bridge-sum mode decay at g_prompt =
+            // t60_loop_gain(0.45 * t60) per rotation — the fast PROMPT sound —
+            // while out-of-phase unison modes cancel at the bridge (sum ~ 0 ->
+            // v_br ~ 0) and ring at the FULL hold T60: the long singing
+            // aftersound. STRICTLY PASSIVE at all frequencies: the coupling
+            // matrix (I - eps_br * 1*1t) has eigenvalue 1 (an (n_str - 1)-fold
+            // orthogonal-to-the-sum mode — the untouched aftersound) and
+            // 1 - n_str * eps_br = g_prompt in (0, 1): both loop modes stay
+            // gain < 1 with NO magnitude compensation, and 0.0 <= n_str *
+            // eps_br < 1.0 by construction. PERIOD-NORMALIZED: eps_br =
+            // (1 - g_prompt) / n_str keeps the prompt/aftersound split
+            // register-invariant. Monochord: no bridge neighbours -> eps_br =
+            // 0. (Replaces the P9.3 conservative diffusion form eps * (d_k -
+            // mean(neighbours)): SUM = 0 conserved energy but radiated
+            // NOTHING — every partial kept ONE decay rate. The earlier
+            // per-SAMPLE drain variant subtracted 2*eps EVERY sample —
+            // MEASURED T60 collapse 4.23 s -> 0.16 s at A5; g_prompt is a
+            // per-ROTATION gain, orders of magnitude gentler.)
+            let n_str = select(select(2.0, 3.0, tri), 1.0, mono);
+            let g_prompt = t60_loop_gain(t60 * 0.45, pa, sr);
+            let eps_br = select((1.0 - g_prompt) / n_str, 0.0, mono);
             // Asymmetric strike scaling: the hammer loads the strings unevenly.
             let strike_b = select(0.96, 1.03, !mono && !tri);
             let strike_c = 1.03;
@@ -551,22 +566,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 ap2c_s = ap2c.state;
             }
 
-            // --- Conservative bridge coupling (diffusion): v_br_k = eps*(d_k - mean(neighbours)),
-            // SUM(v_br) = 0 exactly. Neighbour mean: bichord -> {B}; trichord -> {B, C};
-            // monochord -> NO coupling (single string — gating is essential: an
-            // ungated self term would drain eps/sample and kill the 11 s bass T60).
-            let mean_bc = select(d_b, (d_b + d_c) * 0.5, tri);
-            let mean_ac = select(d_a, (d_a + d_c) * 0.5, tri);
-            let mean_ab = (d_a + d_b) * 0.5;
+            // --- In-loop damped waves FIRST (raw reads, no coupling) ---
+            // HARPSICHORD FIX 2 pole: the register-scaled in-loop lowpass acts
+            // on each string's OWN wave before bridge coupling (HF partials
+            // bleed faster each pass than the fundamental). States: A ->
+            // v.lp_state, B -> modal_y1.w, C -> modal_y2.w.
+            let lp_a = mix(d_a, v.lp_state, lp_loop_a);
+            let lp_b = select(mix(d_b, v.modal_y1.w, lp_loop_a), 0.0, mono);
+            let lp_c = select(0.0, mix(d_c, v.modal_y2.w, lp_loop_a), tri);
+
+            // --- Passive bridge coupling drain (shared by all strings) ---
+            let v_br = eps_br * (lp_a + lp_b + lp_c);
 
             // --- String A write (all registers) ---
-            // HARPSICHORD FIX 2: the bridge-coupled wave is lowpassed by the
-            // register-scaled in-loop pole BEFORE it re-enters the line (HF
-            // partials bleed faster each pass than the fundamental). State in
-            // v.lp_state — repurposed from the old output radiation LP.
-            let v_br_a = select(eps * (d_a - mean_bc), 0.0, mono);
-            let lp_a = mix(d_a - v_br_a, v.lp_state, lp_loop_a);
-            let next_a = lp_a * (t60_loop_gain(t60, pa, sr) * weinreich) + exciter;
+            let next_a = (lp_a - v_br) * (t60_loop_gain(t60, pa, sr) * weinreich) + exciter;
             delay_lines[dl_base + (v.write_pos & mask)] = next_a;
             v.lp_state = lp_a;
             v.fd_y_prev = rd_a.y_prev;
@@ -574,23 +587,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             v.ap_state2 = ap2a.state;
 
             // --- String B write (bichord/trichord) ---
-            // In-loop LP state: modal_y1.w (was unused).
             var next_b = 0.0;
             if (!mono) {
-                let v_br_b = eps * (d_b - mean_ac);
-                let lp_b = mix(d_b - v_br_b, v.modal_y1.w, lp_loop_a);
-                next_b = lp_b * (t60_loop_gain(t60, pb, sr) * weinreich) + exciter * strike_b;
+                next_b = (lp_b - v_br) * (t60_loop_gain(t60, pb, sr) * weinreich) + exciter * strike_b;
                 delay_lines[dl_base + off_b + (v.write_pos & mask)] = next_b;
                 v.modal_y1 = vec4(rd_b_y, ap1b_s, ap2b_s, lp_b);
             }
 
             // --- String C write (trichord only) ---
-            // In-loop LP state: modal_y2.w (was unused).
             var next_c = 0.0;
             if (tri) {
-                let v_br_c = eps * (d_c - mean_ab);
-                let lp_c = mix(d_c - v_br_c, v.modal_y2.w, lp_loop_a);
-                next_c = lp_c * (t60_loop_gain(t60, pc, sr) * weinreich) + exciter * strike_c;
+                next_c = (lp_c - v_br) * (t60_loop_gain(t60, pc, sr) * weinreich) + exciter * strike_c;
                 delay_lines[dl_base + off_c + (v.write_pos & mask)] = next_c;
                 v.modal_y2 = vec4(rd_c_y, ap1c_s, ap2c_s, lp_c);
             }
