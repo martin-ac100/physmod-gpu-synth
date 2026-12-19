@@ -1,6 +1,7 @@
 # Instrument Physics Models — physmod-gpu-synth-v2
 
-Physical-modeling synthesis of 12 instruments, 256-voice polyphony, computed in
+Physical-modeling synthesis of 16 engines (12 instruments + 4 preset-bank
+engines), 256-voice polyphony, computed in
 Vulkan compute shaders (`wgpu`). Every voice is a per-sample state machine running
 on one GPU thread; the FX chain is a second pass. This document describes the
 algorithm and physics of each instrument so it can be evaluated independently.
@@ -585,6 +586,76 @@ body coloration, not a per-note filter).
 
 ---
 
+## 13. Post-brief engines & the 128-preset bank (2026-12-19)
+
+Four engines were added on top of the original 12 to back the factory preset
+bank (`phys-shared/src/bank.rs`, programs 0..127). `InstrumentKind` gained
+`PipeOrgan = 12, TechnoVa = 13, TechnoFm = 14, RockGuitar = 15`; the FX chain
+needed NO changes (engines 1..15 all use the short 256-tap IR path, Leslie
+stays organ-gated, the master DC blocker is the backstop).
+
+**InstrumentParams is full at 240 B**, so each new engine REUSES an existing
+param block (mapped semantics, documented in `gpu_types.rs` and `bank.rs`):
+
+| Engine | Param block | Mapping |
+|---|---|---|
+| PipeOrgan (12) | organ | drawbars = pipe stops, percussion = chiff amount |
+| TechnoVa (13) | rhodes | tone = cutoff, decay = filter env, buzz = resonance + grit, tremolo = detune spread |
+| TechnoFm (14) | mallet | hardness = FM index, decay = mod env, inharmonic = ratio, tremolo = phase feedback |
+| RockGuitar (15) | guitar | identical semantics; drive = ADAA cascade depth |
+
+**PipeOrgan** — additive pipe-rank bank: 9 drawbar stops at harmonic ratios
+(0.5 .. 10) with a flue spectral tilt (0.50 at the top stop vs 1.00 at the
+16' — pipe-chorus warmth, not a Hammond stack), tonewheel-style foldback,
+speech transient (12-cent sharp-then-settle pitch over 30 ms + chiff noise
+burst in the first 768 samples + continuous wind-noise floor), gate-driven
+speech envelope (~6 ms attack / ~3.5 ms release). No feedback loop → no DC
+blocker needed. IR: stone church body (85/260/710/1750/3400 Hz modes); presets
+push reverb_mix 0.45..0.68, reverb_decay 0.85..0.93.
+
+**TechnoVa** — subtractive: 5 detuned quadratic-polyBLEP saws (`poly_saw`,
+spread = tremolo param) + sub square (`poly_square`, octave down) → 1-pole DC
+blocker (24 Hz corner; the resonator's DC gain is large at low cutoff and
+polyBLEP leaves tiny per-cycle DC — neither may accumulate) → resonant 2-pole
+LP (`y = x + 2r·cos(wc)·y1 − r²·y2`, r ≤ 0.93 → peak gain ≤ 1/(1−r²) ≈ 7.4×,
+poles inside the unit circle) with log-cutoff envelope
+(`fc = 60·240^(f_env·(0.25+tone))`, exp2 not pow per sample) → ADAA grit
+stage (bounded in (−1,1) by construction — the resonator peak cannot blow up
+the output). States: modal_y1.xyzw (LP y1/y2 + DC blocker), modal_y2.x
+(ADAA prev). Presets stay dry (ir_mix 0.0).
+
+**TechnoFm** — 2-op FM: sine modulator at `foldback_ratio(base, mix(0.5, 3.0,
+inharmonic))` (never past the ~5920 Hz ceiling) with a decaying index envelope
+(`hardness·(0.35 + 5.65·e^(−t·rate))` — the 0.35 floor keeps sustained bass
+fat) modulating the carrier phase; bounded phase feedback `(1 + 0.5·tremolo·
+mod_prev)` with mod_prev ∈ [−1,1] — a contraction, no runaway. Presets dry.
+
+**RockGuitar** — the Electric Guitar waveguide verbatim (Thiran reads, age
+guards, damper LP, pluck/pickup taps, register T60 law) with a longer sustain
+(hold 9.5 s bass → 2.8 s treble, release 0.12 s) and a 3-stage ADAA cascade:
+asymmetric preshape (0.22 u² term) → soft-knee interstage compressor
+(`s/(1+0.45|s|)`) → output power stage; every saturation is ADAA
+(divided-difference tanh) so no fold-back harmonics; states in modal_y1.x/.y.
+IR: high-gain 4×12 cab (105 Hz thump + 1250/2400 Hz presence, 2-pass tweeter
+MA). Presets: ir_mix 0.78..0.90, reverb_mix 0.14..0.28.
+
+**The bank** — `factory_bank()` returns 128 presets: 0-11 Acoustic Pianos,
+12-23 Electric Keys & Harp (Rhodes/Harp), 24-35 Hammond & Combo Organs,
+36-47 Church & Pipe Organs, 48-59 Clean & Blues Guitars, 60-71 Rock & Crunch
+Guitars (AC/DC Plexi Rhythm, Angus SG Lead, ...), 72-83 Bowed Strings,
+84-95 Brass & Woodwinds, 96-107 Mallets & Percussion, 108-119 Techno VA
+Synths (Berlin Supersaw, 303 Acid Squelch, ...), 120-127 Techno FM & Bass
+(Techno Donk, ...). Selection: MIDI Program Change (0xC0 →
+`MidiEvent::ProgramChange`) or IPC `select_preset` → `SynthCommand::
+SelectPreset` → render thread clamps `(p as usize).min(127)`, sets
+instrument/globals/params, uploads the IR, bumps `snap_gen` with the new
+`preset_index`. `FullSynthState.presets` (PresetInfo list) is populated at
+startup. Unit tests pin: count 128, program == idx, unique non-empty names,
+every f32 param finite and |x| ≤ 10 (bytemuck sweep of the 240 B block),
+section engine/FX constraints, showcase names.
+
+---
+
 ## FX chain (`fx_mix.wgsl`)
 
 - **Dry mixdown:** 256 voices, index-based pan (`(v&7)/7`, L 0.72–1.0 /
@@ -651,6 +722,18 @@ body coloration, not a per-note filter).
   Bowed +47.3 dB / −3.0¢ unchanged. Side effect: wind pp levels now sit
   close to sustained (pp/ff ≈ 1.2–1.6×) — the boosts lift the whole limit
   cycle, not just the bootstrap.
+- **Four post-brief engines + 128-preset bank (2026-12-19):** suite 52/52
+  (phys-server 30 incl. MIDI `program_change`, phys-shared 14 incl. 5 bank
+  tests, phys-tui 8); naga SPV OK phys_synth 20599 words (fx_mix untouched —
+  engines 1..15 share the 256-tap IR path); `all_instruments_render_finite_
+  and_audible` extended to all 16 engines (live Vulkan adapter: PipeOrgan
+  additive bank, TechnoVa polyBLEP supersaw + resonant LP, TechnoFm 2-op FM,
+  RockGuitar KS + 3-stage ADAA cascade all finite AND audible at default
+  params); `verify_wgsl_16_byte_alignment` green (InstrumentParams unchanged
+  at 240 B — new engines reuse existing blocks); bank tests pin 128
+  sequential programs, unique names, every f32 finite and |x| ≤ 10 (bytemuck
+  sweep), section FX constraints (pipe-organ reverb 0.45..0.68/0.85..0.93,
+  rock ir 0.78..0.90/rev 0.14..0.28, techno ir_mix 0.0).
 - **Leslie 800 Hz crossover (this run):** suite 46/46 (incl. MIDI wire-format
   test); `verify_wgsl_16_byte_alignment` green — FxState still 80 B with the
   f32 `leslie_lp_l/r` pair mirroring the former `_p1/_p2` pad slots at

@@ -69,7 +69,7 @@ fn clamp01(v: f32) -> f32 {
     v.clamp(0.0, 1.0)
 }
 
-fn all_kinds() -> [InstrumentKind; 12] {
+fn all_kinds() -> [InstrumentKind; 16] {
     [
         InstrumentKind::Piano,
         InstrumentKind::ElectricGuitar,
@@ -83,6 +83,10 @@ fn all_kinds() -> [InstrumentKind; 12] {
         InstrumentKind::Rhodes,
         InstrumentKind::Glockenspiel,
         InstrumentKind::Harp,
+        InstrumentKind::PipeOrgan,
+        InstrumentKind::TechnoVa,
+        InstrumentKind::TechnoFm,
+        InstrumentKind::RockGuitar,
     ]
 }
 
@@ -171,6 +175,10 @@ fn short_name(kind: InstrumentKind) -> &'static str {
         InstrumentKind::Rhodes => "Rhodes EP",
         InstrumentKind::Glockenspiel => "Glockenspiel",
         InstrumentKind::Harp => "Harp",
+        InstrumentKind::PipeOrgan => "Pipe Organ",
+        InstrumentKind::TechnoVa => "Techno VA",
+        InstrumentKind::TechnoFm => "Techno FM",
+        InstrumentKind::RockGuitar => "Rock Guitar",
     }
 }
 
@@ -296,7 +304,7 @@ async fn main() -> Result<()> {
             let gain = st.master_gain();
             let ir = st.ir_mix();
             let err_line = st.last_error.as_deref().map(|e| format!("Last error: {}", e)).unwrap_or_default();
-            let help = "Keys: 1-9 instrument, Tab cycles all 12 | [ ] MIDI port | zxcvbnm C4-B4 scale (blip) | Space sustain | Up/Down gain | Left/Right IR mix | p panic | q quit";
+            let help = "Keys: 1-9 instrument, Tab cycles all 16 | [ ] MIDI port | zxcvbnm C4-B4 scale (blip) | Space sustain | Up/Down gain | Left/Right IR mix | p panic | q quit";
             let body = format!(
                 " Connection: {}\n\nMIDI PORTS   Selected: {}\n{}\nTELEMETRY   Voices: {}/{}  GPU: {} us  Peak L: {:.2}  R: {:.2}\n\nPARAMS      Gain: {:.2}  Sustain: {}  IR mix: {:.2}  Reverb: {:.2}  Instrument: {} ({})\n\n{}\n{}",
                 if st.connected { "connected" } else { "disconnected — retrying every 2s" },
@@ -319,7 +327,7 @@ async fn main() -> Result<()> {
             let body_block = Paragraph::new(body).block(Block::default().borders(Borders::ALL).title("Physical Modeling Engine"));
             f.render_widget(body_block, chunks[1]);
 
-            let footer = Paragraph::new(" [1..9] Instrument  [Tab] Cycle all 12  [[ / ]] MIDI port  [zxcvbnm] C-scale  [Space] Sustain  [Up/Down] Gain  [Left/Right] IR mix  [p] Panic  [q] Quit ")
+            let footer = Paragraph::new(" [1..9] Instrument  [Tab] Cycle all 16  [[ / ]] MIDI port  [zxcvbnm] C-scale  [Space] Sustain  [Up/Down] Gain  [Left/Right] IR mix  [p] Panic  [q] Quit ")
                 .block(Block::default().borders(Borders::ALL));
             f.render_widget(footer, chunks[2]);
         })?;
@@ -341,7 +349,7 @@ async fn main() -> Result<()> {
                         OutboundKeyAction::CycleInstrument => {
                             let kinds = all_kinds();
                             let cur = kinds.iter().position(|&k| k == st.synth.instrument).unwrap_or(0);
-                            let _ = outbound_tx.send(ClientMsg::SetInstrument { instrument: kinds[(cur + 1) % 12] });
+                            let _ = outbound_tx.send(ClientMsg::SetInstrument { instrument: kinds[(cur + 1) % kinds.len()] });
                         }
                         OutboundKeyAction::SetInstrument(k) => {
                             let _ = outbound_tx.send(ClientMsg::SetInstrument { instrument: k });

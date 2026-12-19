@@ -804,7 +804,7 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("; "));
     }
 
-    /// Every one of the 12 instruments must render finite AND audible output
+    /// Every one of the 16 engines must render finite AND audible output
     /// from a single sustained note — catches dead branches, silent
     /// oscillators (loop gain below 1 never bootstraps), and NaN blowups in
     /// the physics models. ~0.8 s per instrument covers attack transients and
@@ -831,6 +831,10 @@ mod tests {
             InstrumentKind::Rhodes,
             InstrumentKind::Glockenspiel,
             InstrumentKind::Harp,
+            InstrumentKind::PipeOrgan,
+            InstrumentKind::TechnoVa,
+            InstrumentKind::TechnoFm,
+            InstrumentKind::RockGuitar,
         ];
         for kind in kinds {
             engine.upload_ir(&generate_ir(kind));

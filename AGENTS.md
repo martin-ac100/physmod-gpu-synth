@@ -1,9 +1,9 @@
-# AGENTS.md — GPU Physical Modeling Synthesizer v2 (12 Real Instruments)
+# AGENTS.md — GPU Physical Modeling Synthesizer v2 (16 Engines)
 
 ## Project Goal
-256-voice polyphonic GPU physical modeling synthesizer in Rust for **12 real
-instruments** (realism roadmap P2–P8 complete; see `PHYSICS.md` for the full
-model documentation):
+256-voice polyphonic GPU physical modeling synthesizer in Rust for **16
+engines** — 12 real physical instruments + 4 preset-bank engines (realism
+roadmap P2–P8 complete; see `PHYSICS.md` for the full model documentation):
 0. **Grand Piano** — Thiran waveguide + 2-stage stiffness dispersion all-pass +
    P4 Weinreich velocity hammer (velocity-scaled contact width + contact damping)
    + 3-string unison chorus + 2048-tap soundboard IR
@@ -31,6 +31,17 @@ model documentation):
 9. **Rhodes** — stretched tine modes + tone-bar ring mod (Nyquist-clamped) + tremolo
 10. **Glockenspiel** — free-free bar modes (1 : 2.756 : 5.404 : 8.933)
 11. **Harp** — plucked waveguide + 3 fixed soundboard resonances (bridge-force coupled)
+12. **Pipe Organ** — additive flue/reed stops (flue spectral tilt) + speech
+    chiff + wind noise; reuses the organ param block (PHYSICS.md §13)
+13. **Techno VA Synth** — 5x polyBLEP supersaw + sub square + DC-blocked
+    resonant 2-pole LP (log-cutoff env) + ADAA grit; reuses the rhodes block
+14. **Techno FM Synth** — 2-op FM + decaying index envelope + bounded phase
+    feedback; reuses the mallet block
+15. **Rock Guitar** — high-gain KS waveguide + 3-stage ADAA cascade
+    (preshape/compressor/power); reuses the guitar block
+
+The 4 preset-bank engines (12-15) back the 128-program factory preset bank
+(`phys-shared/src/bank.rs`; MIDI Program Change 0xC0 / IPC `select_preset`).
 
 - **Audio/DSP**: Vulkan compute shaders (`wgpu`) — pass 1: 256 voice threads
   (per-voice multi-timbral: voices branch on `v.instrument`, not the global

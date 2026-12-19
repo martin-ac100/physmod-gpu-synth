@@ -154,6 +154,61 @@ pub fn generate_ir(instrument: InstrumentKind) -> [f32; IR_LEN_MAX] {
             ];
             synth_modal_ir(&mut ir[..IR_LEN], &modes);
         }
+        InstrumentKind::PipeOrgan => {
+            // Stone church / cathedral: heavy low-mid stone body with a long
+            // reflective tail — the pipes radiate mostly uncolored, the ROOM
+            // carries the color (presets push reverb_mix 0.45..0.68 on top).
+            let modes = [
+                (85.0, 0.26, 0.965),
+                (260.0, 0.24, 0.955),
+                (710.0, 0.20, 0.940),
+                (1750.0, 0.14, 0.920),
+                (3400.0, 0.08, 0.900),
+            ];
+            synth_modal_ir(&mut ir[..IR_LEN], &modes);
+        }
+        InstrumentKind::TechnoVa => {
+            // Small neutral control room: near-transparent (the synth IS the
+            // timbre; presets set ir_mix = 0.0 so synths stay punchy). Just a
+            // hint of room body so the default-param render is not bone dry.
+            let modes = [
+                (180.0, 0.16, 0.93),
+                (900.0, 0.14, 0.90),
+                (2800.0, 0.10, 0.87),
+            ];
+            synth_modal_ir(&mut ir[..IR_LEN], &modes);
+        }
+        InstrumentKind::TechnoFm => {
+            // Slightly metallic plate room: matches the FM bell/clang palette
+            // without coloring the carrier (presets set ir_mix = 0.0).
+            let modes = [
+                (220.0, 0.15, 0.92),
+                (1100.0, 0.16, 0.89),
+                (3200.0, 0.12, 0.86),
+                (5200.0, 0.08, 0.84),
+            ];
+            synth_modal_ir(&mut ir[..IR_LEN], &modes);
+        }
+        InstrumentKind::RockGuitar => {
+            // High-gain 4x12 cab: bigger thump + aggressive presence peak than
+            // the clean guitar cab, same steep tweeter rolloff (2-pass MA).
+            let modes = [
+                (105.0, 0.46, 0.93),
+                (340.0, 0.24, 0.90),
+                (1250.0, 0.32, 0.87),
+                (2400.0, 0.32, 0.83),
+                (3900.0, 0.15, 0.77),
+            ];
+            synth_modal_ir(&mut ir[..IR_LEN], &modes);
+            for _ in 0..2 {
+                let mut prev = ir[0];
+                for x in &mut ir[1..IR_LEN] {
+                    let cur = *x;
+                    *x = 0.5 * (cur + prev);
+                    prev = cur;
+                }
+            }
+        }
     }
 
     // P6 dense IR: layer a deterministic sparse-reflection scatter under the
@@ -222,6 +277,10 @@ pub fn ir_filename(instrument: InstrumentKind) -> &'static str {
         InstrumentKind::Rhodes => "rhodes.wav",
         InstrumentKind::Glockenspiel => "glockenspiel.wav",
         InstrumentKind::Harp => "harp.wav",
+        InstrumentKind::PipeOrgan => "pipe_organ.wav",
+        InstrumentKind::TechnoVa => "techno_va.wav",
+        InstrumentKind::TechnoFm => "techno_fm.wav",
+        InstrumentKind::RockGuitar => "rock_guitar.wav",
     }
 }
 
@@ -338,6 +397,10 @@ mod tests {
             InstrumentKind::Rhodes,
             InstrumentKind::Glockenspiel,
             InstrumentKind::Harp,
+            InstrumentKind::PipeOrgan,
+            InstrumentKind::TechnoVa,
+            InstrumentKind::TechnoFm,
+            InstrumentKind::RockGuitar,
         ];
         for k in kinds {
             let ir = generate_ir(k);

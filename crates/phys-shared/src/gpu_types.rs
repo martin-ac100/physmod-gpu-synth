@@ -26,6 +26,11 @@ pub enum InstrumentKind {
     Rhodes = 9,
     Glockenspiel = 10,
     Harp = 11,
+    // --- Post-brief engines (preset bank, 2026-12-19) ---
+    PipeOrgan = 12,
+    TechnoVa = 13,
+    TechnoFm = 14,
+    RockGuitar = 15,
 }
 
 impl InstrumentKind {
@@ -43,6 +48,10 @@ impl InstrumentKind {
             Self::Rhodes => "Rhodes Electric Piano (Tine + Tone-Bar Ring Mod)",
             Self::Glockenspiel => "Glockenspiel (Free-Free Steel Bar Modes)",
             Self::Harp => "Harp (Plucked String + Soundboard Coupling)",
+            Self::PipeOrgan => "Pipe Organ (Additive Flue/Reed Stops + Chiff)",
+            Self::TechnoVa => "Techno VA Synth (PolyBLEP Supersaw + Resonant LP)",
+            Self::TechnoFm => "Techno FM Synth (2-Op FM + Phase Feedback)",
+            Self::RockGuitar => "Rock Guitar (High-Gain KS + ADAA Cascade)",
         }
     }
 }
@@ -51,7 +60,7 @@ impl InstrumentKind {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable, Serialize, Deserialize)]
 pub struct GlobalUniforms {
-    pub instrument: u32,       // 0..11 (InstrumentKind)
+    pub instrument: u32,       // 0..15 (InstrumentKind)
     pub sample_rate: f32,
     pub block_size: u32,
     pub master_gain: f32,
@@ -76,7 +85,18 @@ impl Default for GlobalUniforms {
     }
 }
 
-/// Unified physical modeling parameters for all 12 instruments + Master FX (240 bytes, 16-byte aligned)
+/// Unified physical modeling parameters for all 16 engines + Master FX (240 bytes, 16-byte aligned)
+///
+/// The four post-brief engines (PipeOrgan/TechnoVa/TechnoFm/RockGuitar) reuse
+/// EXISTING param blocks — InstrumentParams is full at 240 B, so each new
+/// engine maps its controls onto the block whose semantics fit best (documented
+/// per block below and in phys-shared/src/bank.rs):
+///   PipeOrgan  -> organ block (drawbars = pipe stops, percussion = chiff)
+///   TechnoVa   -> rhodes block (tone = cutoff, decay = filter env,
+///                 buzz = resonance + grit, tremolo = detune spread)
+///   TechnoFm   -> mallet block (hardness = FM index, decay = modulator env,
+///                 inharmonic = ratio, tremolo = phase feedback)
+///   RockGuitar -> guitar block (identical semantics; drive = ADAA cascade)
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable, Serialize, Deserialize)]
 pub struct InstrumentParams {

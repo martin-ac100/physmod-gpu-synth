@@ -10,10 +10,12 @@ engine over a local **WebSocket JSON API**.
 | --- | --- |
 | ![Web GUI](docs/screenshots/web-ui.png) | ![TUI](docs/screenshots/tui.png) |
 
-## The 12 instruments
+## The 16 engines
 
 Real physics models, not samples or subtractive synthesis — see
-[`PHYSICS.md`](PHYSICS.md) for the full algorithm documentation.
+[`PHYSICS.md`](PHYSICS.md) for the full algorithm documentation. Engines
+13-16 back the 128-program factory preset bank (MIDI Program Change /
+`select_preset` IPC).
 
 | # | Instrument | Physics model |
 |---|------------|---------------|
@@ -29,6 +31,10 @@ Real physics models, not samples or subtractive synthesis — see
 | 10 | Rhodes EP | Stretched tine modes + tone-bar ring modulation + tremolo |
 | 11 | Glockenspiel | Free-free bar modes (1 : 2.756 : 5.404 : 8.933) |
 | 12 | Harp | Plucked waveguide + 3 fixed soundboard resonances (bridge-force coupled) |
+| 13 | Pipe Organ | Additive flue/reed stops with flue spectral tilt + speech chiff + wind noise (preset bank engine) |
+| 14 | Techno VA Synth | 5x polyBLEP supersaw + sub square + DC-blocked resonant 2-pole LP with log-cutoff env + ADAA grit (preset bank engine) |
+| 15 | Techno FM Synth | 2-op FM with decaying index envelope + bounded phase feedback (preset bank engine) |
+| 16 | Rock Guitar | High-gain KS waveguide + 3-stage ADAA cascade (preshape -> compressor -> power stage) (preset bank engine) |
 
 Voices are **multi-timbral**: the instrument is stamped at note allocation, so
 a ringing voice keeps its physics when you switch instruments mid-note.
@@ -89,7 +95,7 @@ embedded via `include_str!`.
 | Key | Action |
 |-----|--------|
 | `1`–`9` | Select instrument |
-| `Tab` | Cycle all 12 instruments |
+| `Tab` | Cycle all 16 engines |
 | `[` / `]` | Cycle MIDI input port |
 | `z x c v b n m` | C4–B4 note blips |
 | `Space` | Sustain pedal |

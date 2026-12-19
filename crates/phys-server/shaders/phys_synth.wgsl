@@ -1,4 +1,5 @@
-// Pass 1: 256-Voice GPU Physical Modeling Compute Shader (12 Real Instruments)
+// Pass 1: 256-Voice GPU Physical Modeling Compute Shader (16 Engines:
+//   12 physical instruments + 4 preset-bank engines)
 //   0 = Grand Piano (Waveguide + 2nd-order stiffness dispersion all-pass + hammer + 3-string detune)
 //   1 = Electric Guitar (Extended Karplus-Strong + pluck/pickup comb filters)
 //   2 = Hammond B3 Organ (9 drawbars + 2nd/3rd harmonic percussion + key click + leakage)
@@ -11,6 +12,10 @@
 //   9 = Rhodes EP (tine modal bank + tone-bar ring mod + tremolo)
 //   10 = Glockenspiel (free-free steel bar modes)
 //   11 = Harp (plucked waveguide + fixed soundboard resonances)
+//   12 = Pipe Organ (additive flue/reed stops + chiff + wind noise)
+//   13 = Techno VA Synth (polyBLEP supersaw + resonant 2-pole LP + ADAA drive)
+//   14 = Techno FM Synth (2-op FM + phase feedback + index envelope)
+//   15 = Rock Guitar (high-gain KS waveguide + 3-stage ADAA cascade)
 //
 // Dispatch: MAX_VOICES/64 workgroups of 64 threads — one thread per voice,
 // each a serial per-sample physics loop. Inactive voices early-out (cheap).
@@ -275,6 +280,34 @@ fn foldback_ratio(base_f: f32, ratio: f32) -> f32 {
         n += 1u;
     }
     return r;
+}
+
+// ==================== Band-limited oscillator primitives (Techno VA) ====================
+// Quadratic polyBLEP step correction: t is the phase distance from a
+// discontinuity within [0, dt); returns a 1 -> 0 ramp replacing the instant
+// step with a smooth one-sample-interval transition. dt = freq/sr. For an
+// edge with level change delta (new = old + delta): value = naive - delta*poly.
+fn poly_blep(t: f32, dt: f32) -> f32 {
+    if (t >= dt) {
+        return 0.0;
+    }
+    let x = t / dt - 1.0;   // [-1, 0)
+    return x * x * (x + 2.0);
+}
+// Band-limited saw, phase in [0,1): naive 2*ph-1 (rising ramp) with the wrap
+// at ph=0 a FALLING edge (+1 -> -1, delta = -2): value = naive + 2*poly.
+fn poly_saw(ph: f32, dt: f32) -> f32 {
+    return 2.0 * ph - 1.0 + 2.0 * poly_blep(ph, dt);
+}
+// Band-limited square, phase in [0,1): +1 on [0,0.5), -1 on [0.5,1).
+// Rising edge at ph=0 (-1 -> +1, delta = +2): -2*poly(ph). Falling edge at
+// ph=0.5 (+1 -> -1, delta = -2): +2*poly(fract(ph-0.5)) (the fract wraps the
+// sub-0.5 phases to [0.5,1) where poly is already 0).
+fn poly_square(ph: f32, dt: f32) -> f32 {
+    var t = select(-1.0, 1.0, ph < 0.5);
+    t -= 2.0 * poly_blep(ph, dt);
+    t += 2.0 * poly_blep(fract(ph - 0.5), dt);
+    return t;
 }
 
 // Smith-style bow friction reflection curve (evaluator rebuild, 2026-12-14):
@@ -1620,9 +1653,247 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 v.is_active = 0u;
             }
 
+        } else if (v.instrument == 12u) {
+            // ==================== 12: PIPE ORGAN (additive flue/reed stops + chiff) ====================
+            // Additive pipe-rank bank: each drawbar is a pipe stop contributing
+            // a sine at its harmonic ratio, tilted by a flue spectral law — a
+            // flue pipe radiates a strong fundamental with fast-rolling
+            // harmonics, unlike the Hammond's near-square tonewheel stack.
+            // Speech transient: chiff noise burst + a slight sharp-then-settle
+            // pitch (wind-pressure spike at pipe speech) + a continuous wind
+            // noise floor. No feedback loop -> no DC blocker needed (partials
+            // are AC sines, noise is zero-mean). Reuses the ORGAN param block:
+            // drawbars = pipe stops, percussion = chiff amount.
+            let gate_level = f32(v.gate);
+            // Speech envelope: fast chiff attack (~6 ms time constant), quick
+            // pipe release (~3.5 ms) — pipes speak and stop fast.
+            let env_rate = select(0.006, 0.0035, v.gate == 1u);
+            v.env_level = mix(v.env_level, gate_level, env_rate);
+
+            // Pipe speech transient: pitch starts ~12 cents sharp (wind
+            // pressure spike) and settles over ~30 ms.
+            let t_pipe = f32(v.age_samples) / sr;
+            let speech = 1.0 + 0.007 * exp(-t_pipe / 0.030);
+            let v_detune = voice_micro_detune(v_idx);
+            let freq_eff = base_freq * v_detune * speech;
+
+            v.phase_main = fract(v.phase_main + freq_eff * inv_sr);
+            let p = v.phase_main * TWO_PI;
+
+            // 9 pipe stops (16' .. mixture) with the flue tilt: higher partials
+            // carry progressively less energy (0.50 at the top stop vs 1.00 at
+            // the 16'), so the stack reads as a pipe chorus, not a Hammond.
+            var sum = 0.0;
+            sum += sin(p * foldback_ratio(base_freq, 0.5)) * params.organ_drawbars_a.x * 1.00;
+            sum += sin(p * foldback_ratio(base_freq, 1.0)) * params.organ_drawbars_a.y * 0.92;
+            sum += sin(p * foldback_ratio(base_freq, 2.0)) * params.organ_drawbars_a.z * 0.85;
+            sum += sin(p * foldback_ratio(base_freq, 3.0)) * params.organ_drawbars_a.w * 0.78;
+            sum += sin(p * foldback_ratio(base_freq, 4.0)) * params.organ_drawbars_b.x * 0.72;
+            sum += sin(p * foldback_ratio(base_freq, 5.0)) * params.organ_drawbars_b.y * 0.66;
+            sum += sin(p * foldback_ratio(base_freq, 6.0)) * params.organ_drawbars_b.z * 0.61;
+            sum += sin(p * foldback_ratio(base_freq, 8.0)) * params.organ_drawbars_b.w * 0.55;
+            sum += sin(p * foldback_ratio(base_freq, 10.0)) * params.organ_drawbar_9 * 0.50;
+
+            // Chiff: noise burst at pipe speech (first ~15 ms), velocity-
+            // scaled, amount tracked by the percussion param.
+            var chiff = 0.0;
+            if (v.age_samples < 768u) {
+                let rnd = next_rand(v.rng_state);
+                v.rng_state = rnd.state;
+                chiff = rnd.value * 0.22 * v.velocity * params.organ_percussion * exp(-t_pipe / 0.008);
+            }
+            // Continuous wind-noise floor (the pipe's air jet).
+            let rnd_w = next_rand(v.rng_state);
+            v.rng_state = rnd_w.state;
+            let wind = rnd_w.value * 0.012;
+
+            sample = ((sum * 0.16) + chiff + wind) * v.env_level;
+            if (v.gate == 0u && v.env_level < 0.001) {
+                v.is_active = 0u;
+            }
+
+        } else if (v.instrument == 13u) {
+            // ==================== 13: TECHNO VA SYNTH (polyBLEP supersaw + resonant LP) ====================
+            // Classic subtractive VA: 5 detuned band-limited (quadratic
+            // polyBLEP) saws + a sub square into a resonant 2-pole lowpass
+            // with a log-cutoff envelope, then ADAA saturation for grit.
+            // Reuses the RHODES param block: tone -> cutoff, decay -> filter
+            // env length, buzz -> resonance + drive grit, tremolo -> detune
+            // spread. Presets set ir_mix = 0.0 (synths stay punchy/dry).
+            let gate_level = f32(v.gate);
+            // Snappy amp envelope: ~0.15 ms attack, ~10 ms release (stabs).
+            let env_rate = select(0.010, 0.15, v.gate == 1u);
+            v.env_level = mix(v.env_level, gate_level, env_rate);
+
+            // Filter envelope: log-cutoff sweep from the top down, length set
+            // by the decay param (decay 1.0 -> ~1.7 s tail, 0.1 -> ~0.18 s).
+            let tf = f32(v.age_samples) / sr;
+            let decay_rate = 0.6 + (1.0 - params.rhodes_decay) * 5.5;
+            let f_env = exp(-tf * decay_rate);
+
+            // Resonant 2-pole LP (same resonator recurrence as the modal
+            // banks): H(z) = 1/(1 - 2r cos wc z^-1 + r^2 z^-2); peak gain
+            // <= 1/(1 - r^2) <= 7.4x at r <= 0.93 — controlled resonance.
+            // States: y[n-1] = modal_y1.x, y[n-2] = modal_y1.y.
+            let r = clamp(0.50 + params.rhodes_buzz * 0.43, 0.0, 0.93);
+            // Log-cutoff: 60 Hz * 240^(f_env * (0.25 + tone)) — tone=1 opens
+            // to the Nyquist clamp, tone=0 sits at ~240 Hz. exp2 is cheaper
+            // than pow per sample (the hoist-block lesson).
+            let fc = clamp(60.0 * exp2(7.90689 * f_env * (0.25 + params.rhodes_tone)), 40.0, sr * 0.45);
+            let wc = fc * (TWO_PI * inv_sr);
+            let sa1 = 2.0 * r * cos(wc);
+            let sa2 = r * r;
+
+            // Supersaw spread: tremolo param widens the 5-saw detune.
+            let spread = 0.004 + params.rhodes_tremolo * 0.020;
+            let dt = base_freq * 1.03 * inv_sr;   // covers the widest detune
+            v.phase_main = fract(v.phase_main + base_freq * inv_sr);
+            v.phase_sub = fract(v.phase_sub + base_freq * 0.5 * inv_sr);
+
+            var osc = 0.0;
+            osc += poly_saw(fract(v.phase_main - spread), dt);
+            osc += poly_saw(fract(v.phase_main - spread * 0.5), dt);
+            osc += poly_saw(v.phase_main, dt);
+            osc += poly_saw(fract(v.phase_main + spread * 0.5), dt);
+            osc += poly_saw(fract(v.phase_main + spread), dt);
+            osc += poly_square(v.phase_sub, base_freq * 0.5 * inv_sr) * 0.55;
+
+            // DC blocker on the filter input: the resonator's DC gain is
+            // 1/(1 - sa1 + sa2) (large at low cutoff + high resonance) and
+            // polyBLEP leaves a tiny per-cycle DC — neither may accumulate.
+            // States: x_prev = modal_y1.z, blocker_out_prev = modal_y1.w.
+            let dc_r = 0.9995;   // ~24 Hz corner @ 48 kHz
+            let dc_in = osc - v.modal_y1.z + dc_r * v.modal_y1.w;
+            v.modal_y1.z = osc;
+            v.modal_y1.w = dc_in;
+
+            let lp = dc_in + sa1 * v.modal_y1.x - sa2 * v.modal_y1.y;
+            v.modal_y1.y = v.modal_y1.x;
+            v.modal_y1.x = lp;
+
+            // ADAA grit stage: buzz-scaled drive through the band-limited
+            // tanh (state: modal_y2.x), level preserved by /sqrt(drive).
+            // adaa_tanh is bounded in (-1, 1) by construction (F' = tanh), so
+            // the resonator peak can never blow up the output.
+            let drive = 1.0 + params.rhodes_buzz * 5.0;
+            let u = lp * drive * 1.6;
+            let u_prev = select(u, v.modal_y2.x, v.age_samples > 1u);
+            v.modal_y2.x = u;
+            sample = adaa_tanh(u, u_prev) / sqrt(drive) * 0.55 * v.env_level;
+            if (v.gate == 0u && v.env_level < 0.001) {
+                v.is_active = 0u;
+            }
+
+        } else if (v.instrument == 14u) {
+            // ==================== 14: TECHNO FM SYNTH (2-op FM + phase feedback) ====================
+            // Classic 2-operator FM: a sine modulator at ratio * f0 with a
+            // decaying index envelope (plus a sustained floor for fat bass)
+            // modulates the carrier phase; bounded phase feedback from the
+            // previous modulator sample adds the classic FM drift. Reuses the
+            // MALLET param block: hardness -> index, decay -> mod env,
+            // inharmonic -> ratio (0.5 sub-bass .. 3.0 metallic bell),
+            // tremolo -> phase feedback depth. Presets set ir_mix = 0.0.
+            let gate_level = f32(v.gate);
+            let env_rate = select(0.03, 0.30, v.gate == 1u);
+            v.env_level = mix(v.env_level, gate_level, env_rate);
+
+            // Ratio with Nyquist foldback (same fold as Hammond/Rhodes): the
+            // modulator never runs past the ~5920 Hz ceiling.
+            let ratio = foldback_ratio(base_freq, mix(0.5, 3.0, params.mallet_inharmonic));
+            // Index envelope: hardness-scaled, decaying with the decay param,
+            // with a 0.35*hardness floor so sustained notes keep FM color.
+            let tf_fm = f32(v.age_samples) / sr;
+            let idx_rate = 2.0 + (1.0 - params.mallet_decay) * 10.0;
+            let idx = params.mallet_hardness * (0.35 + 5.65 * exp(-tf_fm * idx_rate));
+
+            // Bounded phase feedback: the carrier increment is scaled by
+            // (1 + 0.5 * tremolo * mod_prev) with mod_prev in [-1, 1] — the
+            // increment stays within +/-50% of nominal, a contraction (no
+            // runaway). State: modal_y1.x = previous modulator sample.
+            v.phase_sub = fract(v.phase_sub + ratio * base_freq * inv_sr);
+            let m_out = sin(v.phase_sub * TWO_PI);
+            let fb = 1.0 + 0.5 * params.mallet_tremolo * v.modal_y1.x;
+            v.modal_y1.x = m_out;
+            v.phase_main = fract(v.phase_main + base_freq * fb * inv_sr);
+
+            sample = sin(v.phase_main * TWO_PI) * 0.50 * v.env_level;
+            if (v.gate == 0u && v.env_level < 0.001) {
+                v.is_active = 0u;
+            }
+
+        } else if (v.instrument == 15u) {
+            // ==================== 15: ROCK GUITAR (high-gain KS + 3-stage ADAA cascade) ====================
+            // Same extended-Karplus-Strong waveguide as the Electric Guitar
+            // (Thiran reads, age guards, damper LP, register T60 law) with a
+            // LONGER sustain (hold 9.5 s bass -> 2.8 s treble — the high-gain
+            // amp feeds string energy back) and a 3-stage ADAA gain cascade
+            // instead of the single tube preamp: asymmetric preshape (even
+            // harmonics) -> soft-knee interstage compressor -> output power
+            // stage. Every saturation is ADAA (divided-difference tanh,
+            // bounded in (-1, 1)) so no fold-back harmonics; states ride in
+            // modal_y1.x/.y (unused elsewhere in this branch, zeroed at
+            // allocation).
+            let v_detune = voice_micro_detune(v_idx);
+            let stretch = strike_pitch_stretch(v.velocity, v.age_samples, sr);
+            let freq_eff = base_freq * v_detune * stretch;
+            let period_target = clamp(sr / freq_eff, 4.0, f32(DELAY_LEN - 4u));
+            let w_fund = TWO_PI * freq_eff * inv_sr;
+            let lp_alpha = clamp(0.08 + params.guitar_damping * 0.55, 0.05, 0.85);
+            let tau_comp = lp_phase_delay(lp_alpha, w_fund);
+            let period = max(4.0, period_target - tau_comp);
+
+            var exciter = 0.0;
+            if (v.exciter_samples > 0u) {
+                let rnd = next_rand(v.rng_state);
+                v.rng_state = rnd.state;
+                exciter = rnd.value * v.velocity * 0.70;
+                v.exciter_samples -= 1u;
+            }
+
+            let rd = read_delay_thiran(dl_base, v.write_pos, v.age_samples, period, v.fd_y_prev);
+            v.fd_y_prev = rd.y_prev;
+            let delayed = rd.value;
+            let pluck_tap = read_delay_linear(dl_base, v.write_pos, v.age_samples, max(1.0, period * params.guitar_pluck_pos));
+            let pickup_tap = read_delay_linear(dl_base, v.write_pos, v.age_samples, max(1.0, period * params.guitar_pickup_pos));
+
+            let reg = clamp((log2(base_freq) - 5.78) / 5.2, 0.0, 1.0);
+            let t60 = select(0.12, mix(9.5, 2.8, reg), v.gate == 1u);
+            let decay = t60_loop_gain(t60, period, sr);
+            v.lp_state = mix(delayed, v.lp_state, lp_alpha);
+            let next_val = (v.lp_state * decay) + (exciter - pluck_tap * 0.30 * f32(v.exciter_samples > 0u));
+
+            delay_lines[dl_base + v.write_pos] = next_val;
+            v.write_pos = (v.write_pos + 1u) & DELAY_MASK;
+
+            sample = next_val - pickup_tap * 0.60;
+
+            // 3-stage ADAA cascade (high-gain stack):
+            let drive = 1.0 + params.guitar_drive * 24.0;
+            let u = sample * drive;
+            // Stage 1 — asymmetric tube preshape (stronger than the clean
+            // guitar's 0.15: rock grind) + band-limited saturation.
+            let u1 = u + 0.22 * (u * u) / (1.0 + abs(u));
+            let u1_prev = select(u1, v.modal_y1.x, v.age_samples > 1u);
+            v.modal_y1.x = u1;
+            let s1 = adaa_tanh(u1, u1_prev);
+            // Stage 2 — soft-knee interstage compressor (tames preshape peaks
+            // before the output stage).
+            let s2 = s1 / (1.0 + abs(s1) * 0.45);
+            let in3 = s2 * 1.5;
+            let in3_prev = select(in3, v.modal_y1.y * 1.5, v.age_samples > 1u);
+            v.modal_y1.y = s2;
+            // Stage 3 — output power stage; /sqrt(drive) level preservation.
+            let s3 = adaa_tanh(in3, in3_prev);
+            sample = s3 * 0.85 / sqrt(drive);
+
+            v.energy = mix(v.energy, abs(sample), 0.008);
+            if (v.gate == 0u && v.energy < 0.0004 && v.exciter_samples == 0u) {
+                v.is_active = 0u;
+            }
+
         } else {
             // Defensive: unknown instrument id renders silence. (The IPC layer
-            // validates the serde enum, so 0..11 always covers real requests.)
+            // validates the serde enum, so 0..15 always covers real requests.)
             sample = 0.0;
         }
 

@@ -6,6 +6,7 @@ mod voice_alloc;
 
 use anyhow::Result;
 use phys_shared::{
+    bank,
     gpu_types::{
         BLOCK_SIZE, GlobalUniforms, InstrumentKind, InstrumentParams, SAMPLE_RATE,
     },
@@ -35,6 +36,9 @@ pub enum SynthCommand {
     SetModWheel(f32),
     SetPitchBend(f32),
     SetInstrument(InstrumentKind),
+    /// Factory preset selection (MIDI Program Change / IPC): loads engine +
+    /// params + IR. Program numbers outside 0..127 clamp to the bank ends.
+    SelectPreset(u8),
     UpdateParams(InstrumentParams),
     SetMasterGain(f32),
     Panic,
@@ -80,7 +84,7 @@ impl SynthShared {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
-    info!("Starting GPU Physical Modeling Synth v2 (12 Instruments) on ws://127.0.0.1:9001/ws");
+    info!("Starting GPU Physical Modeling Synth v2 (16 Engines, 128 Presets) on ws://127.0.0.1:9001/ws");
 
     let shared = Arc::new(SynthShared::new());
     let (cmd_tx, cmd_rx) = mpsc::channel::<SynthCommand>();
@@ -162,6 +166,7 @@ async fn main() -> Result<()> {
         let mut snap = shared.state.lock().unwrap();
         snap.full.midi_ports = ports.clone();
         snap.full.selected_midi_port = ports.first().cloned();
+        snap.full.presets = bank::preset_infos();
     }
     // Bridge MIDI events into the synth command stream.
     let bridge_tx = cmd_tx.clone();
@@ -177,6 +182,7 @@ async fn main() -> Result<()> {
                     midi::MidiEvent::Sustain { down } => SynthCommand::SetSustain(down),
                     midi::MidiEvent::ModWheel { value } => SynthCommand::SetModWheel(value),
                     midi::MidiEvent::PitchBend { value } => SynthCommand::SetPitchBend(value),
+                    midi::MidiEvent::ProgramChange { program } => SynthCommand::SelectPreset(program),
                 };
                 if bridge_tx.send(cmd).is_err() {
                     break;
@@ -263,6 +269,9 @@ fn spawn_render_thread(
             let mut params = InstrumentParams::default();
             let mut instrument = InstrumentKind::Piano;
             let mut globals = GlobalUniforms::default();
+            // Factory preset bank (built once; lookup is a clamp + index).
+            let bank = bank::factory_bank();
+            let mut preset_index = 0u8;
             let mut out = [0.0f32; BLOCK_SIZE * 2];
             let start = Instant::now();
             let mut blocks: u64 = 0;
@@ -307,6 +316,25 @@ fn spawn_render_thread(
                             engine.upload_ir(&ir);
                             display_dirty = true;
                         }
+                        SynthCommand::SelectPreset(program) => {
+                            // Clamp into the 128-program bank (out-of-range
+                            // MIDI/IPC values wrap to the ends, never panic).
+                            let preset = &bank[(program as usize).min(127)];
+                            instrument = preset.engine;
+                            globals.instrument = preset.engine as u32;
+                            params = preset.params;
+                            preset_index = preset.program;
+                            let (ir, from_wav) = load_or_generate_ir(preset.engine, std::path::Path::new("irs"));
+                            info!(
+                                "Preset {}: '{}' ({:?}) — IR {}",
+                                preset.program,
+                                preset.name,
+                                preset.engine,
+                                if from_wav { "wav" } else { "procedural" }
+                            );
+                            engine.upload_ir(&ir);
+                            display_dirty = true;
+                        }
                         SynthCommand::UpdateParams(p) => {
                             params = p;
                             display_dirty = true;
@@ -329,6 +357,7 @@ fn spawn_render_thread(
                     snap.full.instrument = instrument;
                     snap.full.params = params;
                     snap.full.globals = globals;
+                    snap.full.preset_index = preset_index;
                     shared.snap_gen.fetch_add(1, Ordering::Relaxed);
                 }
 
@@ -393,6 +422,7 @@ fn spawn_render_thread(
                     snap.full.instrument = instrument;
                     snap.full.params = params;
                     snap.full.globals = globals;
+                    snap.full.preset_index = preset_index;
                     snap.full.active_voices = alloc.active_count();
                     snap.full.gpu_time_us = engine.last_gpu_us;
                     snap.peak_l = peak_l;

@@ -9,6 +9,7 @@ pub enum MidiEvent {
     Sustain { down: bool },
     ModWheel { value: f32 },
     PitchBend { value: f32 },
+    ProgramChange { program: u8 },
 }
 
 pub struct MidiManager {
@@ -110,6 +111,9 @@ pub fn parse_midi(data: &[u8], running_status: &mut Option<u8>, out: &mut Vec<Mi
                     out.push(MidiEvent::ModWheel { value: d2 as f32 / 127.0 });
                 }
             }
+            0xC0 => {
+                out.push(MidiEvent::ProgramChange { program: d1 & 0x7F });
+            }
             0xE0 => {
                 let raw = ((d2 as u16) << 7) | (d1 as u16);
                 let value = (raw as f32 - 8192.0) / 8192.0;
@@ -182,6 +186,18 @@ mod tests {
         parse_midi(&[0x90, 60, 100], &mut rs, &mut out);
         parse_midi(&[62, 90], &mut rs, &mut out); // running status note on
         assert_eq!(out, vec![MidiEvent::NoteOn { note: 60, velocity: 100 }, MidiEvent::NoteOn { note: 62, velocity: 90 }]);
+    }
+
+    #[test]
+    fn program_change() {
+        assert_eq!(run(&[0xC0, 42]), vec![MidiEvent::ProgramChange { program: 42 }]);
+        assert_eq!(run(&[0xC0, 0]), vec![MidiEvent::ProgramChange { program: 0 }]);
+        // running status carries program change too
+        let mut rs = None;
+        let mut out = Vec::new();
+        parse_midi(&[0xC0, 5], &mut rs, &mut out);
+        parse_midi(&[9], &mut rs, &mut out);
+        assert_eq!(out, vec![MidiEvent::ProgramChange { program: 5 }, MidiEvent::ProgramChange { program: 9 }]);
     }
 
     #[test]

@@ -140,6 +140,9 @@ async fn handle_client_msg(hub: &IpcHub, msg: ClientMsg, socket: &mut WebSocket)
         ClientMsg::SetInstrument { instrument } => {
             let _ = hub.cmd_tx.send(SynthCommand::SetInstrument(instrument));
         }
+        ClientMsg::SelectPreset { program } => {
+            let _ = hub.cmd_tx.send(SynthCommand::SelectPreset(program));
+        }
         ClientMsg::UpdateParams { params } => {
             let _ = hub.cmd_tx.send(SynthCommand::UpdateParams(params));
         }
