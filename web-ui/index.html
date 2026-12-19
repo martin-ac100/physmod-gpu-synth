@@ -97,7 +97,13 @@
     /* ---------- parameter panels ---------- */
     .panel { display: none; padding: 14px; margin-bottom: 12px; }
     .panel.active { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px 18px; }
-    .panel h3 {
+    /* Master FX panel: always visible, NOT a .panel — selectEngine() strips
+       .active from every .panel[id^='panel-'] and must never touch this one. */
+    .fx-panel {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 14px 18px; padding: 14px; margin-bottom: 12px;
+    }
+    .panel h3, .fx-panel h3 {
       grid-column: 1 / -1; margin: 0; font-size: 12px; letter-spacing: 0.08em;
       text-transform: uppercase; color: var(--dim);
     }
@@ -129,7 +135,7 @@
     }
     .wkey.on { background: linear-gradient(#7dd3fc, #38bdf8); color: #081120; }
     .bkey {
-      position: absolute; top: 0; height: 58%; width: 7.5%; margin-left: -3.75%;
+      position: absolute; top: 0; height: 58%; width: 4.4%; margin-left: -2.2%;
       background: linear-gradient(#1e293b, #0f172a); color: #94a3b8;
       border: 1px solid #0f172a; border-radius: 0 0 4px 4px; z-index: 2;
       font-family: var(--mono); font-size: 9px; display: flex;
@@ -319,7 +325,7 @@
   </div>
 
   <!-- ================= FX + master ================= -->
-  <div class="panel card active" id="panel-fx" style="display:grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px 18px;">
+  <div class="fx-panel card" id="panel-fx">
     <h3>Master FX</h3>
     <div class="ctl"><label>Body / Cab IR Mix <span class="val"></span></label><input type="range" data-param="ir_mix" min="0" max="1" step="0.01" value="0.70"></div>
     <div class="ctl"><label>Stereo Reverb Mix <span class="val"></span></label><input type="range" data-param="reverb_mix" min="0" max="1" step="0.01" value="0.28"></div>
@@ -526,7 +532,8 @@
       });
     }
 
-    // Master gain / mod wheel are globals, not InstrumentParams.
+    // Master gain / mod wheel are globals, not InstrumentParams — double-click
+    // still resets them to the Rust defaults (0.45 / 0.0).
     const gainEl = document.getElementById("master_gain");
     const modEl = document.getElementById("mod_wheel");
     gainEl.addEventListener("input", () => {
@@ -536,6 +543,16 @@
     modEl.addEventListener("input", () => {
       refreshReadout(modEl);
       send({ type: "set_mod_wheel", value: parseFloat(modEl.value) });
+    });
+    gainEl.addEventListener("dblclick", () => {
+      gainEl.value = 0.45;
+      refreshReadout(gainEl);
+      send({ type: "set_master_gain", gain: 0.45 });
+    });
+    modEl.addEventListener("dblclick", () => {
+      modEl.value = 0;
+      refreshReadout(modEl);
+      send({ type: "set_mod_wheel", value: 0 });
     });
     refreshReadout(gainEl); refreshReadout(modEl);
 
@@ -562,6 +579,14 @@
 
       if (typeof s.globals.master_gain === "number") { gainEl.value = s.globals.master_gain; refreshReadout(gainEl); }
       if (typeof s.globals.mod_wheel === "number") { modEl.value = s.globals.mod_wheel; refreshReadout(modEl); }
+      // Hardware MIDI sustain pedal: globals.sustain_pedal is authoritative —
+      // sync the button so a pedal press from hardware (or a server-side
+      // state change) is reflected in the UI.
+      if (typeof s.globals.sustain_pedal === "number") {
+        sustainDown = Boolean(s.globals.sustain_pedal);
+        sustainBtn.textContent = `Sustain: ${sustainDown ? "ON" : "OFF"}`;
+        sustainBtn.classList.toggle("on", sustainDown);
+      }
 
       // Engine tab sync (server is authoritative — preset loads switch engines).
       const idx = ENGINES.findIndex(e => e.id === s.instrument);
@@ -618,10 +643,14 @@
     }
 
     // ================= preset bar =================
-    function rebuildPresetSelect() {
+    // Filtering REBUILDS the <optgroup>/<option> children directly from
+    // presetBank.filter(...) — toggling option.style.display is unreliable
+    // across browsers (Chromium/Safari/Firefox render hidden <option>s
+    // inconsistently inside the <select> popup), so we rebuild instead.
+    function buildPresetOptions(list) {
       presetSel.innerHTML = "";
       let group = null, cat = null;
-      for (const p of presetBank) {
+      for (const p of list) {
         if (p.category !== cat) {
           cat = p.category;
           group = document.createElement("optgroup");
@@ -634,22 +663,23 @@
         opt.dataset.name = p.name.toLowerCase();
         group.appendChild(opt);
       }
+    }
+
+    function rebuildPresetSelect() {
       applyPresetFilter();
     }
 
     function applyPresetFilter() {
       const q = presetSearch.value.trim().toLowerCase();
-      let visible = 0;
-      for (const group of presetSel.querySelectorAll("optgroup")) {
-        let groupVisible = 0;
-        for (const opt of group.querySelectorAll("option")) {
-          const show = !q || opt.dataset.name.includes(q) || opt.value === String(presetIndex);
-          opt.style.display = show ? "" : "none";
-          if (show) { groupVisible++; visible++; }
-        }
-        group.style.display = groupVisible ? "" : "none";
-      }
-      presetHint.textContent = q ? `${visible} match${visible === 1 ? "" : "es"}` : "";
+      // The current preset stays visible even when it doesn't match the query,
+      // so the selection is never orphaned by filtering.
+      const list = q
+        ? presetBank.filter(p => p.name.toLowerCase().includes(q) || p.program === presetIndex)
+        : presetBank;
+      buildPresetOptions(list);
+      const cur = String(presetIndex);
+      if (list.some(p => String(p.program) === cur)) presetSel.value = cur;
+      presetHint.textContent = q ? `${list.length} match${list.length === 1 ? "" : "es"}` : "";
     }
 
     presetSearch.addEventListener("input", applyPresetFilter);
@@ -687,7 +717,7 @@
       sustainBtn.classList.toggle("on", sustainDown);
       send({ type: "set_sustain", down: sustainDown });
     };
-    document.getElementById("panic").onclick = () => send({ type: "panic" });
+    document.getElementById("panic").onclick = () => { send({ type: "panic" }); releaseAllKeys(false); };
     portSel.onchange = () => { const v = portSel.value; if (v) send({ type: "select_midi_port", name: v }); };
     document.getElementById("midi_refresh").onclick = () => send({ type: "refresh_midi_ports" });
 
@@ -703,7 +733,10 @@
       { pc: 1, after: 0 }, { pc: 3, after: 1 }, { pc: 6, after: 3 },
       { pc: 8, after: 4 }, { pc: 10, after: 5 },
     ];
-    const ROW_KEYS = ["a", "w", "s", "e", "d", "f", "t", "g", "y", "h", "u", "j", "k"];
+    // Physical key codes (layout-independent: the QWERTY-labeled row works on
+    // QWERTZ/AZERTY hardware too — e.code follows the physical key, e.key
+    // follows the localized label).
+    const ROW_CODES = ["KeyA", "KeyW", "KeyS", "KeyE", "KeyD", "KeyF", "KeyT", "KeyG", "KeyY", "KeyH", "KeyU", "KeyJ", "KeyK"];
     let octave = 4;                       // C4 base
     const heldKeys = new Set();           // computer-keyboard held notes
     const keyEls = new Map();             // midi note -> element(s)
@@ -741,7 +774,7 @@
           const el = document.createElement("div");
           el.className = "bkey";
           // Black key centered on the boundary between white keys after/after+1
-          // (margin-left: -3.75% in CSS centers the 7.5%-wide key on `left`).
+          // (margin-left: -2.2% in CSS centers the 4.4%-wide key on `left`).
           el.style.left = ((o * 7 + b.after + 1) * WW) + "%";
           el.textContent = noteName(n);
           el.dataset.note = n;
@@ -782,6 +815,19 @@
     document.getElementById("oct_up").onclick = () => setOctave(octave + 1);
     buildKeyboard();
 
+    // Release all held computer-keyboard notes and clear any stale .on
+    // highlights. sendOff=true also sends per-note note_off (window-blur
+    // stuck-note guard); Panic doesn't need it — the server's panic message
+    // already kills every voice.
+    function releaseAllKeys(sendOff) {
+      for (const n of heldKeys) {
+        if (sendOff) send({ type: "note_off", note: n });
+        highlight(n, false);
+      }
+      heldKeys.clear();
+      kbEl.querySelectorAll(".wkey.on, .bkey.on").forEach(el => el.classList.remove("on"));
+    }
+
     // ================= global keyboard hotkeys =================
     // Ignore when typing in an input/select (the preset search box handles its
     // own Esc). Note triggers ignore e.repeat.
@@ -812,6 +858,10 @@
         if (e.code === "BracketRight") { stepPreset(+1); e.preventDefault(); return; }
       }
 
+      // Octave down / up on physical codes (layout-independent).
+      if (e.code === "KeyZ") { setOctave(octave - 1); return; }
+      if (e.code === "KeyX") { setOctave(octave + 1); return; }
+
       switch (e.key) {
         case "/":
           presetSearch.focus();
@@ -824,15 +874,13 @@
           return;
         case "Escape":
           send({ type: "panic" });
+          releaseAllKeys(false);
           return;
-        case "z": case "Z":
-          setOctave(octave - 1); return;
-        case "x": case "X":
-          setOctave(octave + 1); return;
       }
 
-      // Chromatic row A W S E D F T G Y H U J K -> C..C at the current octave.
-      const rk = ROW_KEYS.indexOf(e.key.toLowerCase());
+      // Chromatic row A W S E D F T G Y H U J K -> C..C at the current octave
+      // (physical codes — QWERTZ/AZERTY safe).
+      const rk = ROW_CODES.indexOf(e.code);
       if (rk >= 0 && !e.repeat && !e.metaKey && !e.ctrlKey && !e.altKey) {
         const n = (octave + 1) * 12 + rk;
         if (!heldKeys.has(n)) {
@@ -845,7 +893,7 @@
     });
 
     window.addEventListener("keyup", (e) => {
-      const rk = ROW_KEYS.indexOf(e.key.toLowerCase());
+      const rk = ROW_CODES.indexOf(e.code);
       if (rk >= 0) {
         const n = (octave + 1) * 12 + rk;
         if (heldKeys.delete(n)) {
@@ -856,10 +904,7 @@
     });
 
     // Release held computer keys if the window loses focus (stuck-note guard).
-    window.addEventListener("blur", () => {
-      for (const n of heldKeys) { send({ type: "note_off", note: n }); highlight(n, false); }
-      heldKeys.clear();
-    });
+    window.addEventListener("blur", () => releaseAllKeys(true));
 
     // ================= go =================
     connect();
