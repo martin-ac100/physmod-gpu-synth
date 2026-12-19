@@ -26,6 +26,18 @@ Two compute passes per 256-sample block (5.33 ms @ 48 kHz):
    bichord / trichord by register — `2047u` / `1023u` / `511u` sub-lines via
    `read_delay_thiran_masked`), bridge-coupled by a period-normalized
    passive Weinreich drain; see section 1 (Grand Piano).
+   **Loop-invariant modal hoist:** the four modal branches (Mallet 5u,
+   Timpani 8u, Rhodes 9u, Glockenspiel 10u) run inside the per-sample loop,
+   so their per-block coefficients (ratios/freqs/T60 radii/a1/a2/gains,
+   mallet coupl, timpani boom, rhodes ring rate) were being recomputed 256x
+   per block per voice. They depend only on params/base_freq/v_idx (gate is
+   block-stable), so they are computed ONCE before the loop in an
+   instrument-gated `hoist_*` block; the sample loop keeps only strike
+   (age/RNG), 2-pole recurrence, phase steps, peak follower and kill checks
+   (Mallet alone: 8 pow + 8 exp + 8 cos + 2 log per sample eliminated).
+   Single-bank branches share `hoist_a1/a2/gains` (a voice runs exactly one
+   branch — instrument stamped at allocation); mallet's upper bank gets the
+   `_b` slots. VoiceState unchanged; piano baselines bit-identical.
 2. **`fx_mix.wgsl`** — FX pass. One workgroup of 256 threads, one thread per
    sample: dry mixdown (index-based pan), sympathetic resonance bus write
    (mono dry mix → `symp_bus`, consumed by pass 1 on the NEXT block),
@@ -245,9 +257,17 @@ filtering, magnetic pickup, asymmetric tube preamp, 4×12 cabinet.
 - **Pickup tap:** output = loop − `0.60·pickup_tap` (pickup-position comb).
 - **P8 per-voice tube preamp** (moved from the FX bus into the voice so each
   guitar voice is preamped individually): asymmetric transfer
-  `tanh(u + 0.15·u²/(1+|u|))/√drive`, `u = sample·drive`,
+  `adaa_tanh(u + 0.15·u²/(1+|u|))/√drive`, `u = sample·drive`,
   `drive = 1 + 16·guitar_drive`. Zero at zero input (no DC bias into the FDN),
-  even-harmonic warmth from the u² term.
+  even-harmonic warmth from the u² term. **Aliasing fix (1st-order ADAA):**
+  the memoryless tanh is replaced by the divided difference of its exact
+  antiderivative F(u) = log(cosh u) = |u| + log(1+exp(−2|u|)) − ln2 (F′ = tanh,
+  overflow-safe since exp(−2|u|) ≤ 1) over the one-sample interval
+  [u_prev, u] — the band-limited slope the ear hears instead of the
+  instantaneous one, so harmonics above Nyquist no longer fold back.
+  `u_prev` lives in `modal_y1.x` (unused by Guitar — per-voice instrument
+  stamping; VoiceState unchanged); |diff| < 1e-4 collapses to the midpoint
+  tanh. MEASURED: 440 Hz +1.0¢, finite/audible.
 - Radiation: 256-tap 4×12 cab IR with 2-pass moving-average speaker rolloff.
 
 ## 3. Hammond B3 Organ (`instrument == 2`)
@@ -259,6 +279,11 @@ harmonics, key click, tonewheel leakage; Leslie rotary speaker.
 
 - Additive drawbars at B3 footages: ratios 0.5, 1.5, 1, 2, 3, 4, 5, 6, 8 × f0,
   each scaled by its drawbar (8 + 1 params), one shared integrated phase.
+  **True tonewheel foldback:** each ratio is octave-folded while its harmonic
+  exceeds the ~5920 Hz wheel-91 ceiling (`foldback_ratio`: halve while
+  base_f·ratio > 5920, max 3 octaves) — the real Hammond folds high drawbars
+  DOWN instead of running past the physical wheel limit / aliasing above
+  Nyquist. The 40 Hz 16′ preamp HPF below is untouched.
 - Percussion: 2nd + 3rd harmonic, fast exponential decay
   (`exp(−age·0.00025)`), scaled by `organ_percussion`.
 - Leakage: fixed 7th-harmonic tone-wheel crosstalk (0.015). Key click: 96-sample
@@ -420,6 +445,10 @@ bank, vibraphone fan motor.
   twice per cycle at every zero crossing; a naive envelope check kills audible
   notes mid-ring. `energy = max(m_inst, energy·0.99995)` tracks the decaying
   peak instead.
+- **Coefficients hoisted pre-loop:** ratios/freqs/T60 radii/a1/a2/gains/coupl
+  are loop-invariant — computed once per block in the `hoist_*` block
+  (section 0); the per-sample body is strike + cascade recurrence + motor
+  phase + peak follower only.
 
 ## 7. Clarinet (`instrument == 6`)
 
@@ -433,10 +462,16 @@ clarinet spectrum.
   pressure-release reflection) → loop locks odd multiples of f0. Damper
   lowpass phase delay compensated at f0.
 - **Reed valve:** first-order pressure valve (no lip mass):
-  `reed_open = clamp(0.40 + 1.8·stiffness·max(dp,0), 0, 1.15)`,
+  `reed_open = clamp(reed_base + 1.8·stiffness·max(dp,0), 0, 1.15)`,
   `flow = dp·reed_open`. Base conductance 0.40 gives healthy startup gain so the
   note self-starts without leaning on the chiff; asymmetric (reed nearly closed
-  on dp < 0) is physically correct.
+  on dp < 0) is physically correct. **Pianissimo fix (brass slope_soft
+  pattern):** `reed_base = 0.40 + 0.70·clamp(1−2·velocity, 0, 1)` — the P9.2b
+  audit measured v=0.25 as MARGINAL (noise-dominated, strongest peak at
+  −143¢, RMS 0.0010, no stable 440 Hz oscillation); below half blow the base
+  conductance rises with the velocity deficit (a soft player still grips the
+  reed), lifting the pp loop gain into the tonal self-start regime. The boost
+  vanishes EXACTLY at v ≥ 0.5 — normal-velocity behavior untouched.
 - **Chiff:** 256-sample quadratic-fade noise burst at attack (tongue attack).
 - Bore loss per round trip (decay 0.9955–0.9988 by gate/loss param).
 - **DC blocker** (pole 0.9995 ≈ 3.8 Hz) on the written wave.
@@ -444,7 +479,8 @@ clarinet spectrum.
   (`(flow − flow[n−1])·0.10`).
 - Vibrato: 5.2 Hz integrated mouth phase, ±1.4%·depth, age-smoothed.
 
-**Measured:** +4¢ (A4, dry).
+**Measured:** +5¢ (A4, dry); pp (v=0.25) RMS 0.1820, +55.8 dB fundamental,
++3.0¢ — tonal self-start at nominal (was 0.0010 RMS at −143¢).
 
 ## 8. Flute (`instrument == 7`)
 
@@ -456,17 +492,25 @@ feedback; open-open bore = FULL-harmonic resonance (all n·f0), breathy tone.
 - Full-period Thiran delay, NET POSITIVE loop sign (open-open reflects without
   inversion) → all harmonics. Low-loss bore (lp_alpha 0.16), phase-delay
   compensated.
-- **Jet transfer:** `jet = u·(1.5 − 0.95·u²/(1+u²))` — compressive saturation:
-  small-signal slope 1.5 (> 1 bootstraps oscillation from breath noise),
-  large-signal slope 0.55 (loop gain < 1 → settles a stable limit cycle instead
-  of railing). `u = delayed·fb + bias`; breath scales both feedback and bias
-  (more air = louder; note dies when you stop blowing since fb → 0 with env).
-  `jet_aim` shifts the operating point (pure → bright).
+- **Jet transfer:** `jet = u·(slope_soft − (slope_soft−0.55)·u²/(1+u²))` —
+  compressive saturation: small-signal slope > 1 bootstraps oscillation from
+  breath noise, large-signal slope 0.55 (loop gain < 1 → settles a stable
+  limit cycle instead of railing). `u = delayed·fb + bias`; breath scales both
+  feedback and bias (more air = louder; note dies when you stop blowing since
+  fb → 0 with env). `jet_aim` shifts the operating point (pure → bright).
+  **Pianissimo fix (brass slope_soft pattern):** `slope_soft = 1.5 +
+  1.5·clamp(1−2·velocity, 0, 1)` — the audit measured v=0.25 as tonal but
+  WEAK (+11.9 dB, marginal bootstrap; jet pull shifts the operating point at
+  low breath pressure). K = 1.5, NOT brass's 4.0: MEASURED — s0 = 3.5
+  over-drives the open-open bore into a −136¢ off-nominal limit cycle (jet
+  pull scales with slope); 1.5 gives s0 = 2.25 at v=0.25. The boost vanishes
+  EXACTLY at v ≥ 0.5 — normal-velocity behavior untouched.
 - Breathiness: air noise, stronger at attack and with jet aim.
 - DC blocker (pole 0.9995); vibrato 4.8 Hz ±1.0%.
 
 **Measured:** −18¢ (A4, dry) — within ±25¢; the jet nonlinearity pulls the
-limit cycle slightly flat vs the linear delay set.
+limit cycle slightly flat vs the linear delay set. pp (v=0.25): RMS 0.2119,
++20.8 dB, +1.0¢ — tonal at nominal.
 
 ## 9. Timpani (`instrument == 8`)
 
@@ -479,6 +523,9 @@ decays (peak-follower kill; the pedal cannot sustain it).
 2.516·stretch), `stretch = 1 + 0.12·inharmonic`; radii decay faster on upper
 modes; strike = 28-sample `sin(age·0.26)` thump + hardness noise; air boom
 weights the fundamental on low notes (`smoothstep(120, 320, f0)` rolloff).
+Modal coefficients (freqs/radii/a1/a2/gains/boom) are loop-invariant and
+HOISTED pre-loop (section 0) — per-sample body: strike + 2-pole + peak
+follower.
 
 ## 10. Rhodes Electric Piano (`instrument == 9`)
 
@@ -489,7 +536,10 @@ One-shot semantics (tine always rings out).
 **Algorithm:** 4-mode bank, ratios (1, 2.004, 3.010, 4.210); strike = 22-sample
 `sin(age·0.37)` + `rhodes_buzz` noise; **tone-bar ring modulator** at
 `min(14·f0, 0.45·sr)` — the Nyquist clamp (L2 fix) prevents aliasing above
-~1.7 kHz; depth 0.35·tone; tremolo 5.5 Hz integrated phase.
+~1.7 kHz; depth 0.35·tone; tremolo 5.5 Hz integrated phase. Modal
+coefficients + the ring rate are loop-invariant and HOISTED pre-loop
+(section 0) — per-sample body: strike + 2-pole + ring/tremolo phase steps +
+peak follower.
 
 ## 11. Glockenspiel (`instrument == 10`)
 
@@ -498,6 +548,8 @@ glassy, bright, fast-decaying upper partials. Always rings out.
 
 **Algorithm:** 4-mode bank at the free-free bar ratios; 14-sample strike;
 upper-mode radii decay much faster (−0.0022…−0.0125); brightness-scaled gains.
+Modal coefficients (freqs/radii/a1/a2/gains) are loop-invariant and HOISTED
+pre-loop (section 0) — per-sample body: strike + 2-pole + peak follower.
 
 ## 12. Harp (`instrument == 11`)
 
@@ -573,11 +625,24 @@ body coloration, not a per-note filter).
 ## Measured verification results (latest run)
 
 - **Pitch (dry, ±25¢ threshold):** Piano −1.0..+3.0¢, Guitar 0.0¢, Bowed +1.0¢,
-  Brass +4.0¢, Brass C6 +3.0¢, Clarinet +4¢, Flute −18¢, Harp 0.0¢ — all pass.
+  Brass +4.0¢, Brass C6 +3.0¢, Clarinet +5¢, Flute −18¢, Harp 0.0¢ — all pass.
 - **Spectral purity (thresholds: fundamental > 15 dB, 2nd harmonic > 3 dB,
   DC < 0.005):** Bowed A4 — fundamental +36.7 dB, harmonics 2–8 +54.2 dB,
   DC −0.00007. Brass A4 — fundamental +52.3 dB, harmonics 2–8 +50.8 dB,
   2nd harmonic +34.8 dB, DC +0.00025.
+- **Wind pianissimo self-start (v = 0.25, `pianissimo_self_start`):**
+  Clarinet RMS 0.1820, +55.8 dB, +3.0¢ (was 0.0010 / −143¢ — reed base
+  conductance boost 0.40 + 0.70·deficit); Flute RMS 0.2119, +20.8 dB,
+  +1.0¢ (was weak +11.9 dB / +27¢ — jet slope boost, K calibrated 4.0 → 1.5
+  after the −136¢ off-nominal measurement). Brass +57.6 dB / −5.0¢ and
+  Bowed +47.3 dB / −3.0¢ unchanged. Side effect: wind pp levels now sit
+  close to sustained (pp/ff ≈ 1.2–1.6×) — the boosts lift the whole limit
+  cycle, not just the bootstrap.
+- **Modal hoist + ADAA preamp + tonewheel foldback (this run):** suite 45/45
+  with piano baselines BIT-IDENTICAL (the hoist is formula-identical; no
+  dedicated modal physics tests exist — `all_instruments_render_finite_and_
+  audible` + `multi_timbral_voice_stamps_dominate_globals` cover the four
+  branches); naga SPV OK phys_synth 17189 words / fx_mix 4845 words.
 - **Piano spectral decay + register balance (harpsichord + treble fix +
   Weinreich bridge coupling + sympathetic bus):** A4 8th harmonic decays
   +11.5 dB faster than the fundamental (128-block baseline, test requires

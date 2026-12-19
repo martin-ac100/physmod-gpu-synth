@@ -244,6 +244,39 @@ fn allpass_1(x: f32, coeff: f32, state0: f32) -> AllPassOut {
     return r;
 }
 
+// 1st-order ADAA (analytic derivative adaptation) tanh — the guitar tube
+// preamp's aliasing fix. A memoryless tanh(u) sampled per-sample folds its
+// harmonics above Nyquist; ADAA instead evaluates the DIVIDED DIFFERENCE of
+// the exact antiderivative F(u) = log(cosh(u)) = |u| + log(1 + exp(-2|u|))
+// - ln2 (F' = tanh, F(0) = 0, overflow-safe: exp(-2|u|) <= 1 for all real u)
+// over the one-sample interval [u_prev, u] — the band-limited slope the
+// ear actually hears. |diff| < 1e-4 collapses to the midpoint tanh.
+fn adaa_tanh_F(u: f32) -> f32 {
+    let a = abs(u);
+    return a + log(1.0 + exp(-2.0 * a)) - 0.69314718;
+}
+fn adaa_tanh(u: f32, u_prev: f32) -> f32 {
+    let diff = u - u_prev;
+    if (abs(diff) < 1e-4) {
+        return tanh(0.5 * (u + u_prev));
+    }
+    return (adaa_tanh_F(u) - adaa_tanh_F(u_prev)) / diff;
+}
+
+// Hammond tonewheel foldback: real tonewheels cap at ~5920 Hz (wheel 91).
+// A drawbar whose harmonic ratio*K exceeds the wheel ceiling folds DOWN by
+// octaves (ratio halved, max 3) instead of running past the physical wheel
+// limit / aliasing. base_f is the played fundamental; K the drawbar ratio.
+fn foldback_ratio(base_f: f32, ratio: f32) -> f32 {
+    var r = ratio;
+    var n = 0u;
+    while (base_f * r > 5920.0 && n < 3u) {
+        r *= 0.5;
+        n += 1u;
+    }
+    return r;
+}
+
 // Smith-style bow friction reflection curve (evaluator rebuild, 2026-12-14):
 //   R(dv) = clamp((|dv*slope| + 0.75)^-4, 0.01, 0.98)
 // Steep stick-slip kink near dv = 0 (R pinned at the 0.98 stick rail), gentle
@@ -342,6 +375,122 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sr = globals.sample_rate;
     let inv_sr = 1.0 / sr;
     let base_freq = max(25.0, v.freq_hz * globals.pitch_bend_ratio);
+
+    // ==================== Loop-invariant modal coefficient hoist ====================
+    // Mallet (5u), Timpani (8u), Rhodes (9u) and Glockenspiel (10u) run inside
+    // the per-sample loop below: their ratios/freqs/w/t60_base/radii/a1/a2/
+    // gains (plus mallet's coupl, timpani's boom, rhodes' ring rate) depend
+    // ONLY on params/base_freq/v_idx/constants (voice_micro_detune(v_idx) is a
+    // per-voice constant; v.gate is stable within a block), so recomputing
+    // them per sample cost 256x per block per voice — mallet alone burned 8
+    // pow + 8 exp + 8 cos + 2 log EVERY sample. Compute them ONCE here, gated
+    // per instrument. The single-bank branches share hoist_a1/a2/gains — a
+    // voice runs exactly one branch (v.instrument is stamped per voice at
+    // allocation); mallet's upper bank gets the _b slots. VoiceState is
+    // UNCHANGED; the loop bodies keep only strike (age/RNG), the 2-pole
+    // recurrence, phase steps, peak follower and kill checks.
+    var hoist_a1 = vec4<f32>(0.0);
+    var hoist_a2 = vec4<f32>(0.0);
+    var hoist_a1_b = vec4<f32>(0.0);
+    var hoist_a2_b = vec4<f32>(0.0);
+    var hoist_gains = vec4<f32>(0.0);
+    var hoist_gains_b = vec4<f32>(0.0);
+    var hoist_coupl = 0.0;
+    var hoist_boom = 1.0;
+    var hoist_ring_rate = 0.0;
+    if (v.instrument == 5u) {
+        // Mallet: lower bank morphs Marimba (1, 4, 10, 18) <-> Vibraphone/Bell
+        // (1, 3.98, 9.2, 15.8); upper bank extends the tuning for the bright
+        // upper partials real bars/bells carry.
+        let ratios_a = vec4<f32>(1.0,
+            mix(4.0, 3.98, params.mallet_inharmonic),
+            mix(10.0, 9.20, params.mallet_inharmonic),
+            mix(18.0, 15.8, params.mallet_inharmonic));
+        let ratios_b = vec4<f32>(mix(27.0, 23.5, params.mallet_inharmonic),
+            mix(36.0, 32.4, params.mallet_inharmonic),
+            mix(46.0, 42.6, params.mallet_inharmonic),
+            mix(56.0, 54.1, params.mallet_inharmonic));
+        let f_eff = base_freq * voice_micro_detune(v_idx);
+        let freqs_a = clamp(vec4<f32>(f_eff) * ratios_a, vec4<f32>(20.0), vec4<f32>(sr * 0.45));
+        let freqs_b = clamp(vec4<f32>(f_eff) * ratios_b, vec4<f32>(20.0), vec4<f32>(sr * 0.45));
+        // P9.2 decay radii: T60(f) = t60_base*(440/f)^0.55 clamped [0.04, 12]
+        // s. t60_base anchors the 440 Hz fundamental to the CURRENT radius law
+        // (0.9988 + mallet_decay*0.0011 per cycle = 0.384 s at default), so the
+        // register/partial balance is the change, not absolute loudness. The
+        // sustain pedal (gate==1) keeps the full ring; pedal-up scales T60 by
+        // 0.11 — the old 0.9965 damped-radius ratio.
+        let t60_base = -6.90775528 / log(0.9988 + params.mallet_decay * 0.0011) / sr
+            * select(0.11, 1.0, v.gate == 1u);
+        let radii_a = vec4<f32>(
+            t60_sample_radius(t60_modal(t60_base, freqs_a.x), sr),
+            t60_sample_radius(t60_modal(t60_base, freqs_a.y), sr),
+            t60_sample_radius(t60_modal(t60_base, freqs_a.z), sr),
+            t60_sample_radius(t60_modal(t60_base, freqs_a.w), sr));
+        let radii_b = vec4<f32>(
+            t60_sample_radius(t60_modal(t60_base, freqs_b.x), sr),
+            t60_sample_radius(t60_modal(t60_base, freqs_b.y), sr),
+            t60_sample_radius(t60_modal(t60_base, freqs_b.z), sr),
+            t60_sample_radius(t60_modal(t60_base, freqs_b.w), sr));
+        hoist_a1 = 2.0 * radii_a * cos(freqs_a * (TWO_PI * inv_sr));
+        hoist_a2 = radii_a * radii_a;
+        hoist_a1_b = 2.0 * radii_b * cos(freqs_b * (TWO_PI * inv_sr));
+        hoist_a2_b = radii_b * radii_b;
+        // Mode excitation gains shaped by mallet hardness — energy falls off
+        // across the partials like a real mallet strike spectrum.
+        hoist_gains = vec4<f32>(1.0, 0.45 * params.mallet_hardness, 0.25 * params.mallet_hardness, 0.12 * params.mallet_hardness);
+        hoist_gains_b = vec4<f32>(0.08 * params.mallet_hardness, 0.05 * params.mallet_hardness, 0.03 * params.mallet_hardness, 0.02 * params.mallet_hardness);
+        hoist_coupl = 0.02 + 0.025 * params.mallet_hardness;
+    } else if (v.instrument == 8u) {
+        // Timpani: stretched 1 : 1.5 : 2 : 2.5 membrane modes + air boom.
+        // T60 anchors the 440 Hz fundamental to the current radius law
+        // (0.99975 + timpani_decay*0.00020 = 1.44 s at default). One-shot: no
+        // gate dependence (the pedal cannot sustain a drum).
+        let stretch = 1.0 + params.timpani_inharmonic * 0.12;
+        let freqs = clamp(vec4<f32>(base_freq * voice_micro_detune(v_idx)) * vec4<f32>(1.0, 1.502, 2.012 * stretch, 2.516 * stretch), vec4<f32>(20.0), vec4<f32>(sr * 0.45));
+        let t60_base = -6.90775528 / log(0.99975 + params.timpani_decay * 0.00020) / sr;
+        let radii = vec4<f32>(
+            t60_sample_radius(t60_modal(t60_base, freqs.x), sr),
+            t60_sample_radius(t60_modal(t60_base, freqs.y), sr),
+            t60_sample_radius(t60_modal(t60_base, freqs.z), sr),
+            t60_sample_radius(t60_modal(t60_base, freqs.w), sr));
+        hoist_a1 = 2.0 * radii * cos(freqs * (TWO_PI * inv_sr));
+        hoist_a2 = radii * radii;
+        let hard = 0.4 + params.timpani_hardness * 0.6;
+        hoist_gains = vec4<f32>(1.0, 0.60, 0.38 * hard, 0.28 * hard);
+        // Air boom weights the fundamental on low notes.
+        hoist_boom = 1.0 + params.timpani_boom * 0.8 * (1.0 - smoothstep(120.0, 320.0, base_freq));
+    } else if (v.instrument == 9u) {
+        // Rhodes: stretched tine partials (0.99980 + rhodes_decay*0.00015 =
+        // 1.40 s at default). One-shot tine.
+        let freqs = clamp(vec4<f32>(base_freq * voice_micro_detune(v_idx)) * vec4<f32>(1.0, 2.004, 3.010, 4.210), vec4<f32>(20.0), vec4<f32>(sr * 0.45));
+        let t60_base = -6.90775528 / log(0.99980 + params.rhodes_decay * 0.00015) / sr;
+        let radii = vec4<f32>(
+            t60_sample_radius(t60_modal(t60_base, freqs.x), sr),
+            t60_sample_radius(t60_modal(t60_base, freqs.y), sr),
+            t60_sample_radius(t60_modal(t60_base, freqs.z), sr),
+            t60_sample_radius(t60_modal(t60_base, freqs.w), sr));
+        hoist_a1 = 2.0 * radii * cos(freqs * (TWO_PI * inv_sr));
+        hoist_a2 = radii * radii;
+        let tone = 0.5 + params.rhodes_tone * 0.5;
+        hoist_gains = vec4<f32>(1.0, 0.55 * tone, 0.35 * tone, 0.22);
+        // Tone-bar ring rate (14:1, clamped below Nyquist: above base_freq
+        // ~1.7kHz the unclamped 14x product would alias into inharmonic
+        // artifacts). The phase step itself stays in the loop.
+        hoist_ring_rate = min(base_freq * 14.0, sr * 0.45) * inv_sr;
+    } else if (v.instrument == 10u) {
+        // Glockenspiel: free-free bar modes (0.99985 + glock_decay*0.00012 -
+        // glock_damp*0.00030 = 1.12 s at default). One-shot bar.
+        let freqs = clamp(vec4<f32>(base_freq * voice_micro_detune(v_idx)) * vec4<f32>(1.0, 2.756, 5.404, 8.933), vec4<f32>(20.0), vec4<f32>(sr * 0.45));
+        let t60_base = -6.90775528 / log(0.99985 + params.glock_decay * 0.00012 - params.glock_damp * 0.00030) / sr;
+        let radii = vec4<f32>(
+            t60_sample_radius(t60_modal(t60_base, freqs.x), sr),
+            t60_sample_radius(t60_modal(t60_base, freqs.y), sr),
+            t60_sample_radius(t60_modal(t60_base, freqs.z), sr),
+            t60_sample_radius(t60_modal(t60_base, freqs.w), sr));
+        hoist_a1 = 2.0 * radii * cos(freqs * (TWO_PI * inv_sr));
+        hoist_a2 = radii * radii;
+        hoist_gains = vec4<f32>(0.85, params.glock_brightness, params.glock_brightness * 0.62, params.glock_brightness * 0.38);
+    }
 
     for (var i = 0u; i < block; i++) {
         var sample = 0.0;
@@ -690,7 +839,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // the u^2 term, /sqrt(drive) level preservation.
             let drive = 1.0 + params.guitar_drive * 16.0;
             let u = sample * drive;
-            sample = tanh(u + 0.15 * (u * u) / (1.0 + abs(u))) / sqrt(drive);
+            // 1st-order ADAA tube preamp (aliasing fix): the shaped drive goes
+            // through the band-limited divided-difference tanh instead of the
+            // instantaneous tanh — same transfer curve, no fold-back harmonics
+            // from sampling the memoryless nonlinearity. State: modal_y1.x
+            // (unused by Guitar — per-voice instrument stamping, zeroed at
+            // allocation; VoiceState unchanged). age <= 1 falls back to the
+            // midpoint tanh (diff = 0 path in adaa_tanh).
+            let u_shaped = u + 0.15 * (u * u) / (1.0 + abs(u));
+            let u_prev = select(u_shaped, v.modal_y1.x, v.age_samples > 1u);
+            v.modal_y1.x = u_shaped;
+            sample = adaa_tanh(u_shaped, u_prev) / sqrt(drive);
 
             v.energy = mix(v.energy, abs(sample), 0.008);
             if (v.gate == 0u && v.energy < 0.0004 && v.exciter_samples == 0u) {
@@ -706,16 +865,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             v.phase_main = fract(v.phase_main + base_freq * inv_sr);
             let p = v.phase_main * TWO_PI;
 
+            // True tonewheel foldback: each drawbar ratio is octave-folded
+            // while its harmonic exceeds the ~5920 Hz wheel-91 ceiling
+            // (foldback_ratio, max 3 octaves) — the real Hammond folds high
+            // drawbars DOWN instead of aliasing. The 40 Hz 16' preamp HPF
+            // below is untouched.
             var sum = 0.0;
-            sum += sin(p * 0.5) * params.organ_drawbars_a.x;
-            sum += sin(p * 1.5) * params.organ_drawbars_a.y;
-            sum += sin(p * 1.0) * params.organ_drawbars_a.z;
-            sum += sin(p * 2.0) * params.organ_drawbars_a.w;
-            sum += sin(p * 3.0) * params.organ_drawbars_b.x;
-            sum += sin(p * 4.0) * params.organ_drawbars_b.y;
-            sum += sin(p * 5.0) * params.organ_drawbars_b.z;
-            sum += sin(p * 6.0) * params.organ_drawbars_b.w;
-            sum += sin(p * 8.0) * params.organ_drawbar_9;
+            sum += sin(p * foldback_ratio(base_freq, 0.5)) * params.organ_drawbars_a.x;
+            sum += sin(p * foldback_ratio(base_freq, 1.5)) * params.organ_drawbars_a.y;
+            sum += sin(p * foldback_ratio(base_freq, 1.0)) * params.organ_drawbars_a.z;
+            sum += sin(p * foldback_ratio(base_freq, 2.0)) * params.organ_drawbars_a.w;
+            sum += sin(p * foldback_ratio(base_freq, 3.0)) * params.organ_drawbars_b.x;
+            sum += sin(p * foldback_ratio(base_freq, 4.0)) * params.organ_drawbars_b.y;
+            sum += sin(p * foldback_ratio(base_freq, 5.0)) * params.organ_drawbars_b.z;
+            sum += sin(p * foldback_ratio(base_freq, 6.0)) * params.organ_drawbars_b.w;
+            sum += sin(p * foldback_ratio(base_freq, 8.0)) * params.organ_drawbar_9;
 
             // P7 Hammond foldback: the 16' tab engages the preamp foldback
             // network, which rolls off the sub region (~40 Hz 1-pole HP) so
@@ -1078,16 +1242,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // Marimba (1, 4, 10, 18) <-> Vibraphone/Bell (1, 3.98, 9.2, 15.8);
             // upper bank extends the tuning (27, 36, 46, 56 <-> 23.5, 32.4, 42.6,
             // 54.1) for the bright upper partials real bars/bells carry.
-            let r1 = 1.0;
-            let r2 = mix(4.0, 3.98, params.mallet_inharmonic);
-            let r3 = mix(10.0, 9.20, params.mallet_inharmonic);
-            let r4 = mix(18.0, 15.8, params.mallet_inharmonic);
-            let r5 = mix(27.0, 23.5, params.mallet_inharmonic);
-            let r6 = mix(36.0, 32.4, params.mallet_inharmonic);
-            let r7 = mix(46.0, 42.6, params.mallet_inharmonic);
-            let r8 = mix(56.0, 54.1, params.mallet_inharmonic);
-            let ratios_a = vec4<f32>(r1, r2, r3, r4);
-            let ratios_b = vec4<f32>(r5, r6, r7, r8);
+            // 8 parallel 2-pole resonators: y[n] = b0*x + 2*R*cos(w)*y[n-1] -
+            // R^2*y[n-2]. ALL modal coefficients (ratios/freqs/T60 radii/a1/a2/
+            // gains/coupl) are HOISTED pre-loop (see "Loop-invariant modal
+            // coefficient hoist" above the sample loop) — the per-sample body
+            // is strike + cascade recurrence + motor phase + peak follower.
 
             // Mallet strike impulse on sample 1..16
             var strike = 0.0;
@@ -1097,53 +1256,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 strike = (sin(f32(v.age_samples) * 0.1963) + rnd.value * params.mallet_hardness * 0.5) * v.velocity * 0.35;
             }
 
-            // 8 parallel 2-pole resonators: y[n] = b0*x + 2*R*cos(w)*y[n-1] - R^2*y[n-2]
-            // P9.2: per-voice micro-detune on the fundamental; T60 law per partial.
-            let f_eff = base_freq * voice_micro_detune(v_idx);
-            let freqs_a = clamp(vec4<f32>(f_eff) * ratios_a, vec4<f32>(20.0), vec4<f32>(sr * 0.45));
-            let freqs_b = clamp(vec4<f32>(f_eff) * ratios_b, vec4<f32>(20.0), vec4<f32>(sr * 0.45));
-            let w_a = freqs_a * (TWO_PI * inv_sr);
-            let w_b = freqs_b * (TWO_PI * inv_sr);
-
-            // P9.2 decay radii: T60(f) = t60_base*(440/f)^0.55 clamped [0.04, 12] s.
-            // t60_base anchors the 440 Hz fundamental to the CURRENT radius law
-            // (0.9988 + mallet_decay*0.0011 per cycle = 0.384 s at default), so the
-            // register/partial balance is the change, not absolute loudness. The
-            // sustain pedal (gate==1) keeps the full ring; pedal-up scales T60 by
-            // 0.11 — the old 0.9965 damped-radius ratio.
-            let t60_base = -6.90775528 / log(0.9988 + params.mallet_decay * 0.0011) / sr
-                * select(0.11, 1.0, v.gate == 1u);
-            let radii_a = vec4<f32>(
-                t60_sample_radius(t60_modal(t60_base, freqs_a.x), sr),
-                t60_sample_radius(t60_modal(t60_base, freqs_a.y), sr),
-                t60_sample_radius(t60_modal(t60_base, freqs_a.z), sr),
-                t60_sample_radius(t60_modal(t60_base, freqs_a.w), sr));
-            let radii_b = vec4<f32>(
-                t60_sample_radius(t60_modal(t60_base, freqs_b.x), sr),
-                t60_sample_radius(t60_modal(t60_base, freqs_b.y), sr),
-                t60_sample_radius(t60_modal(t60_base, freqs_b.z), sr),
-                t60_sample_radius(t60_modal(t60_base, freqs_b.w), sr));
-            let a1_a = 2.0 * radii_a * cos(w_a);
-            let a2_a = radii_a * radii_a;
-            let a1_b = 2.0 * radii_b * cos(w_b);
-            let a2_b = radii_b * radii_b;
-
-            // Mode excitation gains shaped by mallet hardness — energy falls off
-            // across the partials like a real mallet strike spectrum.
-            let gains_a = vec4<f32>(1.0, 0.45 * params.mallet_hardness, 0.25 * params.mallet_hardness, 0.12 * params.mallet_hardness);
-            let gains_b = vec4<f32>(0.08 * params.mallet_hardness, 0.05 * params.mallet_hardness, 0.03 * params.mallet_hardness, 0.02 * params.mallet_hardness);
-
             // P5 COUPLING: cascade feedforward — the upper bank follows the
             // lower bank's motion (energy flows from the strong fundamental
             // partials into the weak upper ones, like a real coupled bar where
             // the upper partials are driven by the fundamental's bar motion).
             // Pure feedforward (upper bank never feeds back down), so the
             // cascade of stable 2-pole sections stays stable at any coupling.
-            let coupl = 0.02 + 0.025 * params.mallet_hardness;
-            let y0_a = gains_a * strike + a1_a * v.modal_y1 - a2_a * v.modal_y2
-                + coupl * vec4<f32>(0.0, v.modal_y1.x, v.modal_y1.y, v.modal_y1.z);
-            let y0_b = gains_b * strike + a1_b * v.modal_y3 - a2_b * v.modal_y4
-                + coupl * 2.0 * y0_a;
+            let y0_a = hoist_gains * strike + hoist_a1 * v.modal_y1 - hoist_a2 * v.modal_y2
+                + hoist_coupl * vec4<f32>(0.0, v.modal_y1.x, v.modal_y1.y, v.modal_y1.z);
+            let y0_b = hoist_gains_b * strike + hoist_a1_b * v.modal_y3 - hoist_a2_b * v.modal_y4
+                + hoist_coupl * 2.0 * y0_a;
             v.modal_y2 = v.modal_y1;
             v.modal_y1 = y0_a;
             v.modal_y4 = v.modal_y3;
@@ -1223,7 +1345,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // healthy startup gain so the note self-starts WITHOUT leaning on
             // the chiff kick; the valve stays asymmetric (reed nearly closed on
             // dp < 0), which is the physically correct clarinet behavior.
-            let reed_open = clamp(0.40 + params.clarinet_reed_stiffness * 1.8 * max(dp, 0.0), 0.0, 1.15);
+            // P9.2b pp fix (brass slope_soft pattern): the audit measured the
+            // v=0.25 reed drive as MARGINAL — noise-dominated, strongest peak
+            // at -143 cents, RMS 0.0010, no stable 440 Hz oscillation. Below
+            // half blow the base conductance rises with the velocity deficit
+            // (a soft player still grips the reed), lifting the pp loop gain
+            // into the tonal self-start regime. The boost vanishes EXACTLY at
+            // v >= 0.5 — normal-velocity behavior untouched.
+            let stiff_pp = clamp(1.0 - 2.0 * v.velocity, 0.0, 1.0);
+            let reed_base = 0.40 + 0.70 * stiff_pp;
+            let reed_open = clamp(reed_base + params.clarinet_reed_stiffness * 1.8 * max(dp, 0.0), 0.0, 1.15);
             let flow = dp * reed_open;
 
             // Bore loss per round trip. NOTE: no extra sign flip here — the
@@ -1292,7 +1423,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // the oscillation from breath noise), large-signal slope 0.55
             // (loop gain falls below 1 => settles a stable limit cycle instead
             // of running to the clamp rail).
-            let jet = u * (1.5 - 0.95 * (u * u) / (1.0 + u * u));
+            // P9.2b pp fix (brass slope_soft pattern): the audit measured flute
+            // pp as tonal but WEAK (+11.9 dB — marginal bootstrap at low
+            // breath pressure; the jet pull shifts the operating point). Below
+            // half blow the small-signal slope rises with the velocity deficit;
+            // large-signal slope stays 0.55; the boost vanishes EXACTLY at
+            // v >= 0.5 — normal-velocity behavior untouched. K = 1.5 (NOT
+            // brass's 4.0): MEASURED — s0 = 3.5 over-drives the open-open
+            // bore into a −136 cents off-nominal limit cycle (jet pull scales
+            // with slope); 1.5 gives s0 = 2.25 at v=0.25, enough lift to
+            // establish the fundamental tonally near nominal.
+            let slope_soft = 1.5 + 1.5 * clamp(1.0 - 2.0 * v.velocity, 0.0, 1.0);
+            let jet = u * (slope_soft - (slope_soft - 0.55) * (u * u) / (1.0 + u * u));
 
             // Breathiness: air noise, stronger at attack and with jet aim.
             // P9.2 release fix: breath tracks the AIRFLOW — the (0.35 + env)
@@ -1333,8 +1475,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // "boom" resonance. Felt-mallet strike = pitch-swept thump +
             // noise slap. Percussion semantics: a struck drum always decays
             // (peak-follower kill, like mallets — the pedal cannot sustain it).
-            let stretch = 1.0 + params.timpani_inharmonic * 0.12;
-            let ratios = vec4<f32>(1.0, 1.502, 2.012 * stretch, 2.516 * stretch);
+            // Modal coefficients (freqs/T60 radii/a1/a2/gains/boom) HOISTED
+            // pre-loop — per-sample body is strike + 2-pole + peak follower.
             var strike = 0.0;
             if (v.age_samples <= 28u) {
                 let rnd = next_rand(v.rng_state);
@@ -1342,30 +1484,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let thump = sin(f32(v.age_samples) * 0.26) * (1.0 - params.timpani_hardness * 0.55);
                 strike = (thump + rnd.value * params.timpani_hardness * 0.8) * v.velocity * 0.5;
             }
-            let freqs = clamp(vec4<f32>(base_freq * voice_micro_detune(v_idx)) * ratios, vec4<f32>(20.0), vec4<f32>(sr * 0.45));
-            let w = freqs * (TWO_PI * inv_sr);
-            // P9.2: T60(f) = t60_base*(440/f)^0.55 clamped [0.04, 12] s; t60_base
-            // anchors the 440 Hz fundamental to the current radius law
-            // (0.99975 + timpani_decay*0.00020 = 1.44 s at default). One-shot:
-            // no gate dependence (the pedal cannot sustain a drum).
-            let t60_base = -6.90775528 / log(0.99975 + params.timpani_decay * 0.00020) / sr;
-            let radii = vec4<f32>(
-                t60_sample_radius(t60_modal(t60_base, freqs.x), sr),
-                t60_sample_radius(t60_modal(t60_base, freqs.y), sr),
-                t60_sample_radius(t60_modal(t60_base, freqs.z), sr),
-                t60_sample_radius(t60_modal(t60_base, freqs.w), sr));
-            let a1 = 2.0 * radii * cos(w);
-            let a2 = radii * radii;
-            let hard = 0.4 + params.timpani_hardness * 0.6;
-            let gains = vec4<f32>(1.0, 0.60, 0.38 * hard, 0.28 * hard);
-            let y0 = gains * strike + a1 * v.modal_y1 - a2 * v.modal_y2;
+            let y0 = hoist_gains * strike + hoist_a1 * v.modal_y1 - hoist_a2 * v.modal_y2;
             v.modal_y2 = v.modal_y1;
             v.modal_y1 = y0;
-            // Air boom weights the fundamental on low notes.
-            let boom = 1.0 + params.timpani_boom * 0.8 * (1.0 - smoothstep(120.0, 320.0, base_freq));
             let t_inst = abs(y0.x) + abs(y0.y) + abs(y0.z) + abs(y0.w);
             v.energy = select(max(t_inst, v.energy * 0.99995), t_inst, v.age_samples <= 1u);
-            sample = (y0.x + y0.y * 0.8 + y0.z * 0.5 + y0.w * 0.3) * 0.32 * boom;
+            // Air boom weights the fundamental on low notes (hoisted).
+            sample = (y0.x + y0.y * 0.8 + y0.z * 0.5 + y0.w * 0.3) * 0.32 * hoist_boom;
             if (v.age_samples > 64u && v.energy < 0.0004) {
                 v.is_active = 0u;
             }
@@ -1376,36 +1501,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // hammer, ring-modulated by the tone bar for the classic E-piano
             // sparkle, through a tremolo circuit. One-shot semantics (the tine
             // always rings out; peak-follower kill, like mallets).
-            let ratios = vec4<f32>(1.0, 2.004, 3.010, 4.210);
+            // Modal coefficients (freqs/T60 radii/a1/a2/gains) + the tone-bar
+            // ring rate HOISTED pre-loop — per-sample body is strike + 2-pole +
+            // ring/tremolo phase steps + peak follower.
             var strike = 0.0;
             if (v.age_samples <= 22u) {
                 let rnd = next_rand(v.rng_state);
                 v.rng_state = rnd.state;
                 strike = (sin(f32(v.age_samples) * 0.37) * (1.0 - params.rhodes_tone * 0.45) + rnd.value * params.rhodes_buzz * 0.8) * v.velocity * 0.45;
             }
-            let freqs = clamp(vec4<f32>(base_freq * voice_micro_detune(v_idx)) * ratios, vec4<f32>(20.0), vec4<f32>(sr * 0.45));
-            let w = freqs * (TWO_PI * inv_sr);
-            // P9.2: T60(f) = t60_base*(440/f)^0.55 clamped [0.04, 12] s; t60_base
-            // anchors the 440 Hz fundamental to the current radius law
-            // (0.99980 + rhodes_decay*0.00015 = 1.40 s at default). One-shot tine.
-            let t60_base = -6.90775528 / log(0.99980 + params.rhodes_decay * 0.00015) / sr;
-            let radii = vec4<f32>(
-                t60_sample_radius(t60_modal(t60_base, freqs.x), sr),
-                t60_sample_radius(t60_modal(t60_base, freqs.y), sr),
-                t60_sample_radius(t60_modal(t60_base, freqs.z), sr),
-                t60_sample_radius(t60_modal(t60_base, freqs.w), sr));
-            let a1 = 2.0 * radii * cos(w);
-            let a2 = radii * radii;
-            let tone = 0.5 + params.rhodes_tone * 0.5;
-            let gains = vec4<f32>(1.0, 0.55 * tone, 0.35 * tone, 0.22);
-            let y0 = gains * strike + a1 * v.modal_y1 - a2 * v.modal_y2;
+            let y0 = hoist_gains * strike + hoist_a1 * v.modal_y1 - hoist_a2 * v.modal_y2;
             v.modal_y2 = v.modal_y1;
             v.modal_y1 = y0;
             let tine = (y0.x + y0.y * 0.6 + y0.z * 0.35 + y0.w * 0.2) * 0.42;
             // Tone-bar ring modulator (per-voice integrated phase, 14:1 ratio).
-            // Clamp the ring frequency below Nyquist: above base_freq ~1.7kHz
-            // the unclamped 14x product would alias into inharmonic artifacts.
-            v.phase_main = fract(v.phase_main + min(base_freq * 14.0, sr * 0.45) * inv_sr);
+            // Rate hoisted; the Nyquist clamp (above base_freq ~1.7kHz the
+            // unclamped 14x product would alias into inharmonic artifacts) is
+            // baked into hoist_ring_rate.
+            v.phase_main = fract(v.phase_main + hoist_ring_rate);
             let ring = 1.0 + sin(TWO_PI * v.phase_main) * 0.35 * params.rhodes_tone;
             // Tremolo circuit (per-voice integrated phase).
             v.phase_sub = fract(v.phase_sub + 5.5 * inv_sr);
@@ -1422,29 +1535,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // Free-free bar modal ratios 1 : 2.756 : 5.404 : 8.933 — glassy
             // and bright, with fast-decaying upper partials. A struck bar
             // always rings out (peak-follower kill, like mallets).
-            let ratios = vec4<f32>(1.0, 2.756, 5.404, 8.933);
+            // Modal coefficients (freqs/T60 radii/a1/a2/gains) HOISTED pre-loop
+            // — per-sample body is strike + 2-pole + peak follower.
             var strike = 0.0;
             if (v.age_samples <= 14u) {
                 let rnd = next_rand(v.rng_state);
                 v.rng_state = rnd.state;
                 strike = (sin(f32(v.age_samples) * 0.60) * 0.55 + rnd.value * params.glock_hardness * 0.75) * v.velocity * 0.32;
             }
-            let freqs = clamp(vec4<f32>(base_freq * voice_micro_detune(v_idx)) * ratios, vec4<f32>(20.0), vec4<f32>(sr * 0.45));
-            let w = freqs * (TWO_PI * inv_sr);
-            // P9.2: T60(f) = t60_base*(440/f)^0.55 clamped [0.04, 12] s; t60_base
-            // anchors the 440 Hz fundamental to the current radius law
-            // (0.99985 + glock_decay*0.00012 - glock_damp*0.00030 = 1.12 s at
-            // default). One-shot bar.
-            let t60_base = -6.90775528 / log(0.99985 + params.glock_decay * 0.00012 - params.glock_damp * 0.00030) / sr;
-            let radii = vec4<f32>(
-                t60_sample_radius(t60_modal(t60_base, freqs.x), sr),
-                t60_sample_radius(t60_modal(t60_base, freqs.y), sr),
-                t60_sample_radius(t60_modal(t60_base, freqs.z), sr),
-                t60_sample_radius(t60_modal(t60_base, freqs.w), sr));
-            let a1 = 2.0 * radii * cos(w);
-            let a2 = radii * radii;
-            let gains = vec4<f32>(0.85, params.glock_brightness, params.glock_brightness * 0.62, params.glock_brightness * 0.38);
-            let y0 = gains * strike + a1 * v.modal_y1 - a2 * v.modal_y2;
+            let y0 = hoist_gains * strike + hoist_a1 * v.modal_y1 - hoist_a2 * v.modal_y2;
             v.modal_y2 = v.modal_y1;
             v.modal_y1 = y0;
             sample = (y0.x + y0.y * 0.9 + y0.z * 0.7 + y0.w * 0.5) * 0.30;
