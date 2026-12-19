@@ -2,163 +2,406 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>GPU Physical Modeling Synth v2 — 16 Engines · 128 Presets</title>
   <style>
-    :root { --bg: #0f172a; --panel: #1e293b; --accent: #38bdf8; --text: #e2e8f0; }
-    body { margin: 0; font-family: system-ui, sans-serif; background: var(--bg); color: var(--text); padding: 16px; }
-    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; background: var(--panel); padding: 12px 16px; border-radius: 8px; margin-bottom: 16px; }
-    .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
-    .tab { padding: 8px 14px; border: 1px solid #334155; background: #0f172a; color: var(--text); border-radius: 6px; cursor: pointer; font-weight: bold; }
-    .tab.active { background: var(--accent); color: #0f172a; }
-    .panel { display: none; background: var(--panel); padding: 16px; border-radius: 8px; border: 1px solid #334155; margin-bottom: 14px; }
-    .panel.active { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; }
-    .fx-bar { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; background: var(--panel); padding: 14px 16px; border-radius: 8px; border: 1px solid #334155; margin-bottom: 14px; }
-    .keys { display: flex; gap: 4px; margin-top: 12px; }
-    .key { flex: 1; height: 90px; background: #f8fafc; color: #0f172a; border: none; border-radius: 4px; font-weight: bold; cursor: pointer; }
-    .key:active { background: var(--accent); }
-    .ctrl { display: flex; gap: 8px; align-items: center; background: var(--panel); padding: 12px 16px; border-radius: 8px; border: 1px solid #334155; margin-bottom: 14px; flex-wrap: wrap; }
-    .ctrl button { padding: 8px 14px; border: 1px solid #334155; background: #0f172a; color: var(--text); border-radius: 6px; cursor: pointer; font-weight: bold; }
-    .ctrl button.on { background: var(--accent); color: #0f172a; }
-    .ctrl select { padding: 8px; border: 1px solid #334155; background: #0f172a; color: var(--text); border-radius: 6px; cursor: pointer; font-weight: bold; }
-    .ctrl .grow { flex: 1; min-width: 160px; }
-    label { display: flex; justify-content: space-between; font-size: 13px; margin-bottom: 4px; }
-    input[type=range] { width: 100%; accent-color: var(--accent); }
-    .telemetry { font-size: 13px; color: #94a3b8; }
+    :root {
+      --bg: #0b1120;        /* canvas */
+      --card: #131c31;      /* cards */
+      --line: #24324a;      /* subtle borders */
+      --text: #e2e8f0;
+      --dim: #8fa3bf;
+      --accent: #38bdf8;    /* cyan active */
+      --danger: #ef4444;    /* panic red */
+      --ok: #4ade80;
+      --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text);
+      font-family: system-ui, "Segoe UI", sans-serif; font-size: 14px;
+      padding: 14px; max-width: 1280px; margin-inline: auto;
+    }
+    .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
+    button { font: inherit; cursor: pointer; }
+
+    /* ---------- header ---------- */
+    header {
+      display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+      padding: 10px 14px; margin-bottom: 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand strong { letter-spacing: 0.06em; font-size: 14px; }
+    #led {
+      width: 10px; height: 10px; border-radius: 50%; background: var(--danger);
+      box-shadow: 0 0 8px var(--danger); flex: none;
+    }
+    #led.on { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    #badge {
+      font-family: var(--mono); font-size: 12px; color: var(--accent);
+      border: 1px solid var(--line); border-radius: 6px; padding: 3px 9px;
+      background: #0b1120; white-space: nowrap; max-width: 340px;
+      overflow: hidden; text-overflow: ellipsis;
+    }
+    .spacer { flex: 1; }
+    .meters { display: flex; flex-direction: column; gap: 3px; width: 130px; flex: none; }
+    .meter-row { display: flex; align-items: center; gap: 6px; }
+    .meter-row span { font-family: var(--mono); font-size: 10px; color: var(--dim); width: 8px; }
+    .meter { flex: 1; height: 6px; background: #0b1120; border: 1px solid var(--line); border-radius: 3px; overflow: hidden; }
+    .meter i {
+      display: block; height: 100%; width: 0%;
+      background: linear-gradient(90deg, #22c55e, #eab308 70%, #ef4444 95%);
+      transition: width 60ms linear;
+    }
+    .pill {
+      font-family: var(--mono); font-size: 11px; color: var(--dim);
+      border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px;
+      background: #0b1120; white-space: nowrap;
+    }
+    .pill b { color: var(--text); font-weight: 600; }
+    .midi-ctl { display: flex; gap: 6px; align-items: center; }
+    select, input[type="text"] {
+      background: #0b1120; color: var(--text); border: 1px solid var(--line);
+      border-radius: 6px; padding: 5px 8px; font: inherit; font-size: 13px;
+    }
+    select:focus, input[type="text"]:focus, button:focus-visible { outline: 1px solid var(--accent); }
+    .btn {
+      background: #0b1120; color: var(--text); border: 1px solid var(--line);
+      border-radius: 6px; padding: 5px 11px; font-weight: 600;
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn.on { background: var(--accent); color: #081120; border-color: var(--accent); }
+    .btn.danger { color: var(--danger); border-color: #7f1d1d; }
+    .btn.danger:hover { background: var(--danger); color: #fff; border-color: var(--danger); }
+
+    /* ---------- engine tabs ---------- */
+    .tabs {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
+      gap: 6px; padding: 10px; margin-bottom: 12px;
+    }
+    .tab {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      background: #0b1120; color: var(--text); border: 1px solid var(--line);
+      border-radius: 7px; padding: 7px 9px; font-size: 12.5px; font-weight: 600;
+      text-align: left;
+    }
+    .tab:hover { border-color: var(--accent); }
+    .tab.active { background: var(--accent); color: #081120; border-color: var(--accent); }
+    .tab.active kbd { background: #081120; color: var(--accent); border-color: #081120; }
+    kbd {
+      font-family: var(--mono); font-size: 10px; color: var(--dim);
+      border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px;
+      padding: 1px 5px; background: #131c31; flex: none;
+    }
+
+    /* ---------- parameter panels ---------- */
+    .panel { display: none; padding: 14px; margin-bottom: 12px; }
+    .panel.active { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px 18px; }
+    .panel h3 {
+      grid-column: 1 / -1; margin: 0; font-size: 12px; letter-spacing: 0.08em;
+      text-transform: uppercase; color: var(--dim);
+    }
+    .ctl label { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 12.5px; margin-bottom: 5px; }
+    .ctl .val { font-family: var(--mono); font-size: 12px; color: var(--accent); }
+    input[type="range"] { width: 100%; accent-color: var(--accent); background: transparent; cursor: pointer; }
+
+    /* ---------- preset bar ---------- */
+    .preset-bar {
+      display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+      padding: 10px 14px; margin-bottom: 12px;
+    }
+    .preset-bar input[type="text"] { width: 170px; }
+    .preset-bar select { flex: 1; min-width: 220px; }
+    .preset-bar .hint { font-size: 11px; color: var(--dim); font-family: var(--mono); }
+
+    /* ---------- keyboard ---------- */
+    .kb-card { padding: 12px 14px 16px; margin-bottom: 12px; }
+    .kb-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+    .kb-head strong { font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--dim); }
+    .kb-head .oct { font-family: var(--mono); font-size: 13px; color: var(--accent); }
+    .kb { position: relative; height: 120px; user-select: none; }
+    .wkey {
+      position: absolute; top: 0; height: 100%; width: calc(100% / 14);
+      background: linear-gradient(#f1f5f9, #cbd5e1); color: #334155;
+      border: 1px solid #64748b; border-radius: 0 0 5px 5px;
+      font-family: var(--mono); font-size: 10px; display: flex;
+      align-items: flex-end; justify-content: center; padding-bottom: 5px;
+    }
+    .wkey.on { background: linear-gradient(#7dd3fc, #38bdf8); color: #081120; }
+    .bkey {
+      position: absolute; top: 0; height: 58%; width: 7.5%; margin-left: -3.75%;
+      background: linear-gradient(#1e293b, #0f172a); color: #94a3b8;
+      border: 1px solid #0f172a; border-radius: 0 0 4px 4px; z-index: 2;
+      font-family: var(--mono); font-size: 9px; display: flex;
+      align-items: flex-end; justify-content: center; padding-bottom: 3px;
+    }
+    .bkey.on { background: linear-gradient(#0ea5e9, #0369a1); color: #e0f2fe; }
+
+    /* ---------- hotkey legend ---------- */
+    details.legend { margin-bottom: 12px; padding: 8px 14px; }
+    details.legend summary { cursor: pointer; font-size: 12.5px; color: var(--dim); font-weight: 600; }
+    details.legend[open] summary { color: var(--accent); margin-bottom: 8px; }
+    .legend-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 4px 18px; font-size: 12px; color: var(--dim); padding-bottom: 6px;
+    }
+    .legend-grid div { display: flex; justify-content: space-between; gap: 10px; }
+    .legend-grid kbd { margin-left: 4px; }
+
+    #err { color: var(--danger); font-family: var(--mono); font-size: 12px; margin-bottom: 10px; display: none; }
   </style>
 </head>
 <body>
-  <header>
-    <div><strong>GPU PHYSICAL SYNTH v2</strong> <span id="status">Disconnected</span> <span class="telemetry" id="telemetry"></span></div>
-    <div class="tabs">
-      <button class="tab active" data-inst="piano">1. Grand Piano</button>
-      <button class="tab" data-inst="electric_guitar">2. Electric Guitar</button>
-      <button class="tab" data-inst="organ">3. B3 Organ</button>
-      <button class="tab" data-inst="bowed_strings">4. Bowed Strings</button>
-      <button class="tab" data-inst="brass">5. Brass</button>
-      <button class="tab" data-inst="mallet">6. Mallet / Vibes</button>
-      <button class="tab" data-inst="clarinet">7. Clarinet</button>
-      <button class="tab" data-inst="flute">8. Flute</button>
-      <button class="tab" data-inst="timpani">9. Timpani</button>
-      <button class="tab" data-inst="rhodes">10. Rhodes EP</button>
-      <button class="tab" data-inst="glockenspiel">11. Glockenspiel</button>
-      <button class="tab" data-inst="harp">12. Harp</button>
+  <header class="card">
+    <div class="brand"><span id="led"></span><strong>GPU PHYSICAL SYNTH v2</strong></div>
+    <span id="badge">connecting…</span>
+    <div class="spacer"></div>
+    <div class="meters" title="Stereo output peak (telemetry)">
+      <div class="meter-row"><span>L</span><div class="meter"><i id="peak-l"></i></div></div>
+      <div class="meter-row"><span>R</span><div class="meter"><i id="peak-r"></i></div></div>
+    </div>
+    <span class="pill">Voices <b id="tv">0</b>/256</span>
+    <span class="pill">GPU <b id="tg">0</b> µs</span>
+    <div class="midi-ctl">
+      <select id="midi_port" title="MIDI input port"></select>
+      <button class="btn" id="midi_refresh" title="Rescan MIDI input devices">⟳</button>
     </div>
   </header>
 
-  <div id="panel-piano" class="panel active">
-    <div><label>Hammer Hardness</label><input type="range" id="piano_hammer_hardness" min="0.1" max="1" step="0.01" value="0.65"></div>
-    <div><label>String Damping</label><input type="range" id="piano_string_damping" min="0" max="1" step="0.01" value="0.25"></div>
-    <div><label>Unison Detune (cents)</label><input type="range" id="piano_detune_cents" min="0" max="5" step="0.1" value="1.4"></div>
-    <div><label>Wire Stiffness (Dispersion)</label><input type="range" id="piano_stiffness" min="0" max="0.6" step="0.01" value="0.28"></div>
+  <div id="err"></div>
+
+  <details class="legend card">
+    <summary><b style="color:var(--accent);">?</b> &nbsp;Keyboard shortcuts</summary>
+    <div class="legend-grid">
+      <div>Engines 1–12 <span><kbd>1</kbd>…<kbd>9</kbd> <kbd>0</kbd> <kbd>-</kbd> <kbd>=</kbd></span></div>
+      <div>Engines 13–16 <span><kbd>⇧1</kbd>–<kbd>⇧4</kbd></span></div>
+      <div>Cycle engine <span><kbd>⇧[</kbd> <kbd>⇧]</kbd></span></div>
+      <div>Preset prev / next <span><kbd>[</kbd> <kbd>]</kbd></span></div>
+      <div>Search presets <span><kbd>/</kbd> · clear <kbd>Esc</kbd></span></div>
+      <div>Sustain pedal <span><kbd>Space</kbd></span></div>
+      <div>Panic <span><kbd>Esc</kbd></span></div>
+      <div>Play chromatic <span><kbd>A W S E D F T G Y H U J K</kbd></span></div>
+      <div>Octave down / up <span><kbd>Z</kbd> <kbd>X</kbd> (C2–C6)</span></div>
+    </div>
+  </details>
+
+  <div class="tabs card" id="tabs"></div>
+
+  <!-- ================= parameter panels ================= -->
+  <div class="panel card active" id="panel-piano">
+    <h3>Grand Piano — dispersion waveguide</h3>
+    <div class="ctl"><label>Hammer Hardness <span class="val"></span></label><input type="range" data-param="piano_hammer_hardness" min="0.1" max="1" step="0.01" value="0.65"></div>
+    <div class="ctl"><label>String Damping <span class="val"></span></label><input type="range" data-param="piano_string_damping" min="0" max="1" step="0.01" value="0.25"></div>
+    <div class="ctl"><label>Unison Detune (cents) <span class="val"></span></label><input type="range" data-param="piano_detune_cents" min="0" max="5" step="0.1" value="1.4"></div>
+    <div class="ctl"><label>Wire Stiffness (Dispersion) <span class="val"></span></label><input type="range" data-param="piano_stiffness" min="0" max="0.6" step="0.01" value="0.28"></div>
   </div>
 
-  <div id="panel-electric_guitar" class="panel">
-    <div><label>Pluck Position</label><input type="range" id="guitar_pluck_pos" min="0.05" max="0.5" step="0.01" value="0.22"></div>
-    <div><label>Pickup Position</label><input type="range" id="guitar_pickup_pos" min="0.05" max="0.4" step="0.01" value="0.16"></div>
-    <div><label>String Damping</label><input type="range" id="guitar_damping" min="0" max="1" step="0.01" value="0.20"></div>
-    <div><label>Tube Amp Drive</label><input type="range" id="guitar_drive" min="0" max="1" step="0.01" value="0.40"></div>
+  <div class="panel card" id="panel-electric_guitar">
+    <h3>Electric Guitar — Karplus-Strong + tube preamp</h3>
+    <div class="ctl"><label>Pluck Position <span class="val"></span></label><input type="range" data-param="guitar_pluck_pos" min="0.05" max="0.5" step="0.01" value="0.22"></div>
+    <div class="ctl"><label>Pickup Position <span class="val"></span></label><input type="range" data-param="guitar_pickup_pos" min="0.05" max="0.4" step="0.01" value="0.16"></div>
+    <div class="ctl"><label>String Damping <span class="val"></span></label><input type="range" data-param="guitar_damping" min="0" max="1" step="0.01" value="0.20"></div>
+    <div class="ctl"><label>Tube Amp Drive <span class="val"></span></label><input type="range" data-param="guitar_drive" min="0" max="1" step="0.01" value="0.40"></div>
   </div>
 
-  <div id="panel-organ" class="panel">
-    <div><label>Leslie Speed (Chorale→Fast)</label><input type="range" id="organ_leslie_speed" min="0" max="1" step="0.01" value="0.20"></div>
-    <div><label>Doppler Leslie Mix</label><input type="range" id="organ_leslie_mix" min="0" max="1" step="0.01" value="0.75"></div>
-    <div><label>Harmonic Percussion</label><input type="range" id="organ_percussion" min="0" max="1" step="0.01" value="0.55"></div>
-    <div><label>1' Drawbar</label><input type="range" id="organ_drawbar_9" min="0" max="1" step="0.01" value="0.25"></div>
+  <div class="panel card" id="panel-organ">
+    <h3>Hammond B3 — drawbars + Doppler Leslie</h3>
+    <div class="ctl"><label>Leslie Speed (Chorale→Fast) <span class="val"></span></label><input type="range" data-param="organ_leslie_speed" min="0" max="1" step="0.01" value="0.20"></div>
+    <div class="ctl"><label>Doppler Leslie Mix <span class="val"></span></label><input type="range" data-param="organ_leslie_mix" min="0" max="1" step="0.01" value="0.75"></div>
+    <div class="ctl"><label>Harmonic Percussion <span class="val"></span></label><input type="range" data-param="organ_percussion" min="0" max="1" step="0.01" value="0.55"></div>
+    <div class="ctl"><label>1' Drawbar <span class="val"></span></label><input type="range" data-param="organ_drawbar_9" min="0" max="1" step="0.01" value="0.25"></div>
   </div>
 
-  <div id="panel-bowed_strings" class="panel">
-    <div><label>Bow Pressure</label><input type="range" id="bow_pressure" min="0.1" max="1" step="0.01" value="0.55"></div>
-    <div><label>Bow Velocity</label><input type="range" id="bow_velocity" min="0.1" max="1" step="0.01" value="0.60"></div>
-    <div><label>Bow Position (Bridge→Neck)</label><input type="range" id="bow_position" min="0.05" max="0.3" step="0.01" value="0.12"></div>
-    <div><label>Vibrato Depth</label><input type="range" id="bow_vibrato_depth" min="0" max="1" step="0.01" value="0.35"></div>
+  <div class="panel card" id="panel-bowed_strings">
+    <h3>Bowed Strings — stick-slip friction</h3>
+    <div class="ctl"><label>Bow Pressure <span class="val"></span></label><input type="range" data-param="bow_pressure" min="0.1" max="1" step="0.01" value="0.55"></div>
+    <div class="ctl"><label>Bow Velocity <span class="val"></span></label><input type="range" data-param="bow_velocity" min="0.1" max="1" step="0.01" value="0.60"></div>
+    <div class="ctl"><label>Bow Position (Bridge→Neck) <span class="val"></span></label><input type="range" data-param="bow_position" min="0.05" max="0.3" step="0.01" value="0.12"></div>
+    <div class="ctl"><label>Vibrato Depth <span class="val"></span></label><input type="range" data-param="bow_vibrato_depth" min="0" max="1" step="0.01" value="0.35"></div>
   </div>
 
-  <div id="panel-brass" class="panel">
-    <div><label>Breath Pressure</label><input type="range" id="brass_breath" min="0.1" max="1" step="0.01" value="0.70"></div>
-    <div><label>Lip Tension</label><input type="range" id="brass_lip_tension" min="0.5" max="1.5" step="0.01" value="1.00"></div>
-    <div><label>Bell Brightness</label><input type="range" id="brass_bell_bright" min="0" max="1" step="0.01" value="0.60"></div>
-    <div><label>Flutter Growl</label><input type="range" id="brass_growl" min="0" max="1" step="0.01" value="0.05"></div>
+  <div class="panel card" id="panel-brass">
+    <h3>Brass — lip-reed valve + bore</h3>
+    <div class="ctl"><label>Breath Pressure <span class="val"></span></label><input type="range" data-param="brass_breath" min="0.1" max="1" step="0.01" value="0.70"></div>
+    <div class="ctl"><label>Lip Tension <span class="val"></span></label><input type="range" data-param="brass_lip_tension" min="0.5" max="1.5" step="0.01" value="1.00"></div>
+    <div class="ctl"><label>Bell Brightness <span class="val"></span></label><input type="range" data-param="brass_bell_bright" min="0" max="1" step="0.01" value="0.60"></div>
+    <div class="ctl"><label>Flutter Growl <span class="val"></span></label><input type="range" data-param="brass_growl" min="0" max="1" step="0.01" value="0.05"></div>
   </div>
 
-  <div id="panel-mallet" class="panel">
-    <div><label>Mallet Hardness</label><input type="range" id="mallet_hardness" min="0.1" max="1" step="0.01" value="0.55"></div>
-    <div><label>Resonance Decay</label><input type="range" id="mallet_decay" min="0.1" max="1" step="0.01" value="0.75"></div>
-    <div><label>Wood→Metal Morph</label><input type="range" id="mallet_inharmonic" min="0" max="1" step="0.01" value="0.20"></div>
-    <div><label>Vibraphone Motor</label><input type="range" id="mallet_tremolo" min="0" max="1" step="0.01" value="0.30"></div>
+  <div class="panel card" id="panel-mallet">
+    <h3>Mallet Percussion — coupled modal bank</h3>
+    <div class="ctl"><label>Mallet Hardness <span class="val"></span></label><input type="range" data-param="mallet_hardness" min="0.1" max="1" step="0.01" value="0.55"></div>
+    <div class="ctl"><label>Resonance Decay <span class="val"></span></label><input type="range" data-param="mallet_decay" min="0.1" max="1" step="0.01" value="0.75"></div>
+    <div class="ctl"><label>Wood→Metal Morph <span class="val"></span></label><input type="range" data-param="mallet_inharmonic" min="0" max="1" step="0.01" value="0.20"></div>
+    <div class="ctl"><label>Vibraphone Motor <span class="val"></span></label><input type="range" data-param="mallet_tremolo" min="0" max="1" step="0.01" value="0.30"></div>
   </div>
 
-  <div id="panel-clarinet" class="panel">
-    <div><label>Reed Strength</label><input type="range" id="clarinet_reed_stiffness" min="0.1" max="1" step="0.01" value="0.55"></div>
-    <div><label>Breath Pressure</label><input type="range" id="clarinet_breath" min="0.1" max="1" step="0.01" value="0.70"></div>
-    <div><label>Bore Loss / Warmth</label><input type="range" id="clarinet_bore_loss" min="0" max="1" step="0.01" value="0.25"></div>
-    <div><label>Mouth Vibrato</label><input type="range" id="clarinet_vibrato" min="0" max="1" step="0.01" value="0.30"></div>
+  <div class="panel card" id="panel-clarinet">
+    <h3>Clarinet — single-reed jet</h3>
+    <div class="ctl"><label>Reed Strength <span class="val"></span></label><input type="range" data-param="clarinet_reed_stiffness" min="0.1" max="1" step="0.01" value="0.55"></div>
+    <div class="ctl"><label>Breath Pressure <span class="val"></span></label><input type="range" data-param="clarinet_breath" min="0.1" max="1" step="0.01" value="0.70"></div>
+    <div class="ctl"><label>Bore Loss / Warmth <span class="val"></span></label><input type="range" data-param="clarinet_bore_loss" min="0" max="1" step="0.01" value="0.25"></div>
+    <div class="ctl"><label>Mouth Vibrato <span class="val"></span></label><input type="range" data-param="clarinet_vibrato" min="0" max="1" step="0.01" value="0.30"></div>
   </div>
 
-  <div id="panel-flute" class="panel">
-    <div><label>Breath Pressure</label><input type="range" id="flute_breath" min="0.1" max="1" step="0.01" value="0.65"></div>
-    <div><label>Jet Aim (Embouchure)</label><input type="range" id="flute_jet_aim" min="0" max="1" step="0.01" value="0.45"></div>
-    <div><label>Air / Breathiness</label><input type="range" id="flute_air_noise" min="0" max="1" step="0.01" value="0.30"></div>
-    <div><label>Head Vibrato</label><input type="range" id="flute_vibrato" min="0" max="1" step="0.01" value="0.25"></div>
+  <div class="panel card" id="panel-flute">
+    <h3>Flute — air jet + open bore</h3>
+    <div class="ctl"><label>Breath Pressure <span class="val"></span></label><input type="range" data-param="flute_breath" min="0.1" max="1" step="0.01" value="0.65"></div>
+    <div class="ctl"><label>Jet Aim (Embouchure) <span class="val"></span></label><input type="range" data-param="flute_jet_aim" min="0" max="1" step="0.01" value="0.45"></div>
+    <div class="ctl"><label>Air / Breathiness <span class="val"></span></label><input type="range" data-param="flute_air_noise" min="0" max="1" step="0.01" value="0.30"></div>
+    <div class="ctl"><label>Head Vibrato <span class="val"></span></label><input type="range" data-param="flute_vibrato" min="0" max="1" step="0.01" value="0.25"></div>
   </div>
 
-  <div id="panel-timpani" class="panel">
-    <div><label>Mallet Hardness</label><input type="range" id="timpani_hardness" min="0.1" max="1" step="0.01" value="0.55"></div>
-    <div><label>Head Tension / Decay</label><input type="range" id="timpani_decay" min="0.1" max="1" step="0.01" value="0.75"></div>
-    <div><label>Mode Stretch</label><input type="range" id="timpani_inharmonic" min="0" max="1" step="0.01" value="0.30"></div>
-    <div><label>Air Boom</label><input type="range" id="timpani_boom" min="0" max="1" step="0.01" value="0.50"></div>
+  <div class="panel card" id="panel-timpani">
+    <h3>Timpani — membrane modes + air boom</h3>
+    <div class="ctl"><label>Mallet Hardness <span class="val"></span></label><input type="range" data-param="timpani_hardness" min="0.1" max="1" step="0.01" value="0.55"></div>
+    <div class="ctl"><label>Head Tension / Decay <span class="val"></span></label><input type="range" data-param="timpani_decay" min="0.1" max="1" step="0.01" value="0.75"></div>
+    <div class="ctl"><label>Mode Stretch <span class="val"></span></label><input type="range" data-param="timpani_inharmonic" min="0" max="1" step="0.01" value="0.30"></div>
+    <div class="ctl"><label>Air Boom <span class="val"></span></label><input type="range" data-param="timpani_boom" min="0" max="1" step="0.01" value="0.50"></div>
   </div>
 
-  <div id="panel-rhodes" class="panel">
-    <div><label>Tone Bar / Sparkle</label><input type="range" id="rhodes_tone" min="0" max="1" step="0.01" value="0.45"></div>
-    <div><label>Tremolo</label><input type="range" id="rhodes_tremolo" min="0" max="1" step="0.01" value="0.30"></div>
-    <div><label>Tine Decay</label><input type="range" id="rhodes_decay" min="0.1" max="1" step="0.01" value="0.65"></div>
-    <div><label>Hammer Buzz</label><input type="range" id="rhodes_buzz" min="0" max="1" step="0.01" value="0.25"></div>
+  <div class="panel card" id="panel-rhodes">
+    <h3>Rhodes EP — tine modes + tone-bar ring mod</h3>
+    <div class="ctl"><label>Tone Bar / Sparkle <span class="val"></span></label><input type="range" data-param="rhodes_tone" min="0" max="1" step="0.01" value="0.45"></div>
+    <div class="ctl"><label>Tine Decay <span class="val"></span></label><input type="range" data-param="rhodes_decay" min="0.1" max="1" step="0.01" value="0.65"></div>
+    <div class="ctl"><label>Hammer Buzz <span class="val"></span></label><input type="range" data-param="rhodes_buzz" min="0" max="1" step="0.01" value="0.25"></div>
+    <div class="ctl"><label>Tremolo <span class="val"></span></label><input type="range" data-param="rhodes_tremolo" min="0" max="1" step="0.01" value="0.30"></div>
   </div>
 
-  <div id="panel-glockenspiel" class="panel">
-    <div><label>Bar Decay</label><input type="range" id="glock_decay" min="0.1" max="1" step="0.01" value="0.55"></div>
-    <div><label>Brightness</label><input type="range" id="glock_brightness" min="0" max="1" step="0.01" value="0.70"></div>
-    <div><label>Mallet Hardness</label><input type="range" id="glock_hardness" min="0.1" max="1" step="0.01" value="0.60"></div>
-    <div><label>Damping / Mute</label><input type="range" id="glock_damp" min="0" max="1" step="0.01" value="0.15"></div>
+  <div class="panel card" id="panel-glockenspiel">
+    <h3>Glockenspiel — free-free bar modes</h3>
+    <div class="ctl"><label>Bar Decay <span class="val"></span></label><input type="range" data-param="glock_decay" min="0.1" max="1" step="0.01" value="0.55"></div>
+    <div class="ctl"><label>Brightness <span class="val"></span></label><input type="range" data-param="glock_brightness" min="0" max="1" step="0.01" value="0.70"></div>
+    <div class="ctl"><label>Mallet Hardness <span class="val"></span></label><input type="range" data-param="glock_hardness" min="0.1" max="1" step="0.01" value="0.60"></div>
+    <div class="ctl"><label>Damping / Mute <span class="val"></span></label><input type="range" data-param="glock_damp" min="0" max="1" step="0.01" value="0.15"></div>
   </div>
 
-  <div id="panel-harp" class="panel">
-    <div><label>Pluck Position</label><input type="range" id="harp_pluck_pos" min="0.05" max="0.5" step="0.01" value="0.22"></div>
-    <div><label>String Damping</label><input type="range" id="harp_string_damp" min="0" max="1" step="0.01" value="0.20"></div>
-    <div><label>Soundboard Coupling</label><input type="range" id="harp_body_mix" min="0" max="1" step="0.01" value="0.55"></div>
-    <div><label>Bridge / Body Mix</label><input type="range" id="harp_brightness" min="0" max="1" step="0.01" value="0.40"></div>
+  <div class="panel card" id="panel-harp">
+    <h3>Harp — plucked string + soundboard</h3>
+    <div class="ctl"><label>Pluck Position <span class="val"></span></label><input type="range" data-param="harp_pluck_pos" min="0.05" max="0.5" step="0.01" value="0.22"></div>
+    <div class="ctl"><label>String Damping <span class="val"></span></label><input type="range" data-param="harp_string_damp" min="0" max="1" step="0.01" value="0.20"></div>
+    <div class="ctl"><label>Soundboard Coupling <span class="val"></span></label><input type="range" data-param="harp_body_mix" min="0" max="1" step="0.01" value="0.55"></div>
+    <div class="ctl"><label>Bridge / Body Mix <span class="val"></span></label><input type="range" data-param="harp_brightness" min="0" max="1" step="0.01" value="0.40"></div>
   </div>
 
-  <div class="fx-bar">
-    <div><label>GPU Body / Cab IR Mix</label><input type="range" id="ir_mix" min="0" max="1" step="0.01" value="0.70"></div>
-    <div><label>Stereo Reverb Mix</label><input type="range" id="reverb_mix" min="0" max="1" step="0.01" value="0.28"></div>
-    <div><label>Reverb Decay</label><input type="range" id="reverb_decay" min="0.2" max="0.95" step="0.01" value="0.78"></div>
-    <div><label>Reverb Damping</label><input type="range" id="reverb_damping" min="0" max="0.85" step="0.01" value="0.35"></div>
+  <div class="panel card" id="panel-pipe_organ">
+    <h3>Pipe Organ — additive flue/reed stops</h3>
+    <div class="ctl"><label>16' Drawbar <span class="val"></span></label><input type="range" data-param-arr="organ_drawbars_a:0" min="0" max="1" step="0.01" value="0.85"></div>
+    <div class="ctl"><label>8' Drawbar <span class="val"></span></label><input type="range" data-param-arr="organ_drawbars_a:1" min="0" max="1" step="0.01" value="0.60"></div>
+    <div class="ctl"><label>4' Drawbar <span class="val"></span></label><input type="range" data-param-arr="organ_drawbars_a:2" min="0" max="1" step="0.01" value="1.00"></div>
+    <div class="ctl"><label>2' Drawbar <span class="val"></span></label><input type="range" data-param-arr="organ_drawbars_a:3" min="0" max="1" step="0.01" value="0.70"></div>
+    <div class="ctl"><label>Chiff <span class="val"></span></label><input type="range" data-param="organ_percussion" min="0" max="1" step="0.01" value="0.55"></div>
+    <div class="ctl"><label>Mixture 1' <span class="val"></span></label><input type="range" data-param="organ_drawbar_9" min="0" max="1" step="0.01" value="0.25"></div>
   </div>
 
-  <div class="ctrl">
-    <div class="grow"><label>Master Gain</label><input type="range" id="master_gain" min="0" max="1" step="0.01" value="0.45"></div>
-    <div class="grow"><label>Mod Wheel (Leslie / Vibrato / Growl)</label><input type="range" id="mod_wheel" min="0" max="1" step="0.01" value="0"></div>
-    <div class="grow"><label>Preset Bank (128 programs)</label><select id="preset_sel"></select></div>
-    <div class="grow"><label>MIDI Input</label><select id="midi_port"></select></div>
-    <button id="midi_refresh" title="Rescan MIDI input devices">⟳ Rescan</button>
-    <button id="sustain">Sustain: OFF</button>
-    <button id="panic">Panic</button>
+  <div class="panel card" id="panel-techno_va">
+    <h3>Techno VA — polyBLEP supersaw + resonant LP</h3>
+    <div class="ctl"><label>Cutoff <span class="val"></span></label><input type="range" data-param="rhodes_tone" min="0" max="1" step="0.01" value="0.45"></div>
+    <div class="ctl"><label>Filter Decay / Pad <span class="val"></span></label><input type="range" data-param="rhodes_decay" min="0.1" max="1" step="0.01" value="0.65"></div>
+    <div class="ctl"><label>Resonance &amp; Grit <span class="val"></span></label><input type="range" data-param="rhodes_buzz" min="0" max="1" step="0.01" value="0.25"></div>
+    <div class="ctl"><label>Supersaw Detune <span class="val"></span></label><input type="range" data-param="rhodes_tremolo" min="0" max="1" step="0.01" value="0.30"></div>
   </div>
 
-  <div style="background:var(--panel); padding:16px; border-radius:8px;">
-    <strong>Test Keyboard (C4–C5)</strong>
-    <div class="keys" id="keyboard"></div>
+  <div class="panel card" id="panel-techno_fm">
+    <h3>Techno FM — 2-op FM + phase feedback</h3>
+    <div class="ctl"><label>FM Index <span class="val"></span></label><input type="range" data-param="mallet_hardness" min="0.1" max="1" step="0.01" value="0.55"></div>
+    <div class="ctl"><label>Mod Decay <span class="val"></span></label><input type="range" data-param="mallet_decay" min="0.1" max="1" step="0.01" value="0.75"></div>
+    <div class="ctl"><label>Mod Ratio <span class="val"></span></label><input type="range" data-param="mallet_inharmonic" min="0" max="1" step="0.01" value="0.20"></div>
+    <div class="ctl"><label>Phase Feedback <span class="val"></span></label><input type="range" data-param="mallet_tremolo" min="0" max="1" step="0.01" value="0.30"></div>
+  </div>
+
+  <div class="panel card" id="panel-rock_guitar">
+    <h3>Rock Guitar — humbucker KS + shared Plexi bus</h3>
+    <div class="ctl"><label>Plexi Crunch Drive <span class="val"></span></label><input type="range" data-param="guitar_drive" min="0" max="1" step="0.01" value="0.40"></div>
+    <div class="ctl"><label>Pick Position <span class="val"></span></label><input type="range" data-param="guitar_pluck_pos" min="0.05" max="0.5" step="0.01" value="0.22"></div>
+    <div class="ctl"><label>Bridge Pickup <span class="val"></span></label><input type="range" data-param="guitar_pickup_pos" min="0.05" max="0.4" step="0.01" value="0.16"></div>
+    <div class="ctl"><label>Palm-Mute Damping <span class="val"></span></label><input type="range" data-param="guitar_damping" min="0" max="1" step="0.01" value="0.20"></div>
+  </div>
+
+  <!-- ================= FX + master ================= -->
+  <div class="panel card active" id="panel-fx" style="display:grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px 18px;">
+    <h3>Master FX</h3>
+    <div class="ctl"><label>Body / Cab IR Mix <span class="val"></span></label><input type="range" data-param="ir_mix" min="0" max="1" step="0.01" value="0.70"></div>
+    <div class="ctl"><label>Stereo Reverb Mix <span class="val"></span></label><input type="range" data-param="reverb_mix" min="0" max="1" step="0.01" value="0.28"></div>
+    <div class="ctl"><label>Reverb Decay <span class="val"></span></label><input type="range" data-param="reverb_decay" min="0.2" max="0.95" step="0.01" value="0.78"></div>
+    <div class="ctl"><label>Reverb Damping <span class="val"></span></label><input type="range" data-param="reverb_damping" min="0" max="0.85" step="0.01" value="0.35"></div>
+    <div class="ctl"><label>Master Gain <span class="val"></span></label><input type="range" id="master_gain" min="0" max="1" step="0.01" value="0.45"></div>
+    <div class="ctl"><label>Mod Wheel (Leslie / Vibrato / Growl) <span class="val"></span></label><input type="range" id="mod_wheel" min="0" max="1" step="0.01" value="0"></div>
+    <div class="ctl" style="display:flex; align-items:flex-end; gap:8px;">
+      <button class="btn" id="sustain" style="flex:1;">Sustain: OFF</button>
+      <button class="btn danger" id="panic" style="flex:1;" title="All notes off (Esc)">Panic</button>
+    </div>
+  </div>
+
+  <!-- ================= preset bar ================= -->
+  <div class="preset-bar card">
+    <input type="text" id="preset_search" placeholder="Search presets  (/)" autocomplete="off">
+    <select id="preset_sel" title="Factory preset bank (128 programs)"></select>
+    <button class="btn" id="preset_prev" title="Previous preset  ([)">◀</button>
+    <button class="btn" id="preset_next" title="Next preset  (])">▶</button>
+    <span class="hint" id="preset_hint"></span>
+  </div>
+
+  <!-- ================= test keyboard ================= -->
+  <div class="kb-card card">
+    <div class="kb-head">
+      <strong>Test Keyboard</strong>
+      <button class="btn" id="oct_down" title="Octave down (Z)">−</button>
+      <span class="oct" id="oct_label">Octave C4</span>
+      <button class="btn" id="oct_up" title="Octave up (X)">+</button>
+      <span class="hint" style="font-size:11px; color:var(--dim); font-family:var(--mono);">computer keys: A W S E D F T G Y H U J K</span>
+    </div>
+    <div class="kb" id="keyboard"></div>
   </div>
 
   <script>
-    const ws = new WebSocket("ws://127.0.0.1:9001/ws");
-    const statusEl = document.getElementById("status");
-    const telemetryEl = document.getElementById("telemetry");
-    const send = (obj) => ws.readyState === 1 && ws.send(JSON.stringify(obj));
+    "use strict";
+    // ================= transport (auto-reconnecting WebSocket) =================
+    let ws = null;
+    const send = (obj) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); };
 
-    // Mirror of phys_shared InstrumentParams (defaults match the Rust Default impl).
-    const params = {
+    function connect() {
+      ws = new WebSocket("ws://127.0.0.1:9001/ws");
+      ws.onopen = () => {
+        ledEl.classList.add("on");
+        send({ type: "get_state" });
+      };
+      ws.onclose = () => {
+        ledEl.classList.remove("on");
+        setTimeout(connect, 1500); // auto-reconnect
+      };
+      ws.onmessage = (ev) => {
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch { return; }
+        if (msg.type === "state_snapshot") onSnapshot(msg.state);
+        else if (msg.type === "telemetry") onTelemetry(msg);
+        else if (msg.type === "error") {
+          errEl.textContent = "ERROR: " + msg.message;
+          errEl.style.display = "block";
+          clearTimeout(errEl._t);
+          errEl._t = setTimeout(() => { errEl.style.display = "none"; }, 6000);
+        }
+      };
+    }
+
+    // ================= DOM refs =================
+    const ledEl = document.getElementById("led");
+    const badgeEl = document.getElementById("badge");
+    const errEl = document.getElementById("err");
+    const tvEl = document.getElementById("tv");
+    const tgEl = document.getElementById("tg");
+    const peakLEl = document.getElementById("peak-l");
+    const peakREl = document.getElementById("peak-r");
+    const portSel = document.getElementById("midi_port");
+    const presetSel = document.getElementById("preset_sel");
+    const presetSearch = document.getElementById("preset_search");
+    const presetHint = document.getElementById("preset_hint");
+    const sustainBtn = document.getElementById("sustain");
+
+    // ================= state mirrors =================
+    // Mirror of phys_shared InstrumentParams (defaults match the Rust Default
+    // impl). Double-click on any slider resets to these.
+    const DEFAULTS = {
       piano_hammer_hardness: 0.65, piano_string_damping: 0.25, piano_detune_cents: 1.4, piano_stiffness: 0.28,
       guitar_pluck_pos: 0.22, guitar_pickup_pos: 0.16, guitar_damping: 0.20, guitar_drive: 0.40,
       organ_drawbars_a: [0.85, 0.60, 1.00, 0.70], organ_drawbars_b: [0.35, 0.45, 0.20, 0.15],
@@ -174,116 +417,270 @@
       harp_pluck_pos: 0.22, harp_string_damp: 0.20, harp_body_mix: 0.55, harp_brightness: 0.40,
       ir_mix: 0.70, reverb_mix: 0.28, reverb_decay: 0.78, reverb_damping: 0.35,
     };
-    const scalarParams = Object.keys(params).filter(k => typeof params[k] === "number");
+    const params = JSON.parse(JSON.stringify(DEFAULTS));
+    const scalarParams = Object.keys(DEFAULTS).filter(k => typeof DEFAULTS[k] === "number");
 
+    const ENGINES = [
+      { id: "piano",          name: "Grand Piano",     key: "1" },
+      { id: "electric_guitar",name: "Electric Guitar", key: "2" },
+      { id: "organ",          name: "Hammond B3",      key: "3" },
+      { id: "bowed_strings",  name: "Bowed Strings",   key: "4" },
+      { id: "brass",          name: "Brass",           key: "5" },
+      { id: "mallet",         name: "Mallet / Vibes",  key: "6" },
+      { id: "clarinet",       name: "Clarinet",        key: "7" },
+      { id: "flute",          name: "Flute",           key: "8" },
+      { id: "timpani",        name: "Timpani",         key: "9" },
+      { id: "rhodes",         name: "Rhodes EP",       key: "0" },
+      { id: "glockenspiel",   name: "Glockenspiel",    key: "-" },
+      { id: "harp",           name: "Harp",            key: "=" },
+      { id: "pipe_organ",     name: "Pipe Organ",      key: "⇧1" },
+      { id: "techno_va",      name: "Techno VA",       key: "⇧2" },
+      { id: "techno_fm",      name: "Techno FM",       key: "⇧3" },
+      { id: "rock_guitar",    name: "Rock Guitar",     key: "⇧4" },
+    ];
+
+    let engineIdx = 0;
+    let presetIndex = 0;
     let lastMidiPorts = null;
     let lastPresetBank = null;
+    let sustainDown = false;
 
-    ws.onopen = () => { statusEl.textContent = "Connected"; statusEl.style.color = "#4ade80"; send({ type: "get_state" }); };
-    ws.onclose = () => { statusEl.textContent = "Disconnected"; statusEl.style.color = "#f87171"; };
-
-    ws.onmessage = (ev) => {
-      let msg;
-      try { msg = JSON.parse(ev.data); } catch { return; }
-      if (msg.type === "state_snapshot") {
-        const s = msg.state;
-        for (const k of scalarParams) {
-          if (typeof s.params[k] === "number") {
-            params[k] = s.params[k];
-            const el = document.getElementById(k);
-            if (el) el.value = s.params[k];
-          }
-        }
-        const gainEl = document.getElementById("master_gain");
-        if (gainEl && typeof s.globals.master_gain === "number") gainEl.value = s.globals.master_gain;
-        document.querySelectorAll(".tab").forEach(btn => btn.classList.toggle("active", btn.dataset.inst === s.instrument));
-        document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
-        const panel = document.getElementById(`panel-${s.instrument}`);
-        if (panel) panel.classList.add("active");
-        const port = s.selected_midi_port ? ` | MIDI: ${s.selected_midi_port}` : "";
-        telemetryEl.textContent = ` | Voices: ${s.active_voices}/256 | GPU: ${s.gpu_time_us} us${port}`;
-        // Sync MIDI input select (only rebuild when the list changes).
-        const portSel = document.getElementById("midi_port");
-        const ports = Array.isArray(s.midi_ports) ? s.midi_ports : [];
-        const key = ports.join("\u0001");
-        if (key !== lastMidiPorts) {
-          const preserve = s.selected_midi_port || portSel.value || "";
-          portSel.innerHTML = "";
-          if (ports.length === 0) {
-            const opt = document.createElement("option");
-            opt.textContent = "(no MIDI inputs)";
-            opt.disabled = true;
-            portSel.appendChild(opt);
-          } else {
-            for (const p of ports) {
-              const opt = document.createElement("option");
-              opt.value = p; opt.textContent = p;
-              portSel.appendChild(opt);
-            }
-          }
-          lastMidiPorts = key;
-          if (ports.includes(preserve)) portSel.value = preserve;
-        }
-        // Sync the preset bank select (rebuild only when the list changes;
-        // programmatic .value assignment never fires onchange, so no echo).
-        const presetSel = document.getElementById("preset_sel");
-        const presets = Array.isArray(s.presets) ? s.presets : [];
-        if (presets.length && presets.length !== lastPresetBank) {
-          presetSel.innerHTML = "";
-          let group = null, cat = null;
-          for (const p of presets) {
-            if (p.category !== cat) {
-              cat = p.category;
-              group = document.createElement("optgroup");
-              group.label = cat;
-              presetSel.appendChild(group);
-            }
-            const opt = document.createElement("option");
-            opt.value = String(p.program);
-            opt.textContent = `${p.program}. ${p.name}`;
-            group.appendChild(opt);
-          }
-          lastPresetBank = presets.length;
-        }
-        if (typeof s.preset_index === "number" && presetSel.value !== String(s.preset_index)) {
-          presetSel.value = String(s.preset_index);
-        }
-      } else if (msg.type === "telemetry") {
-        telemetryEl.textContent = ` | Voices: ${msg.active_voices}/256 | GPU: ${msg.gpu_time_us} us | Peak: ${msg.peak_l.toFixed(2)}/${msg.peak_r.toFixed(2)}`;
-      } else if (msg.type === "error") {
-        telemetryEl.textContent = ` | ERROR: ${msg.message}`;
-      }
-    };
-
-    document.querySelectorAll(".tab").forEach(btn => {
-      btn.onclick = () => {
-        document.querySelectorAll(".tab, .panel").forEach(el => el.classList.remove("active"));
-        btn.classList.add("active");
-        const inst = btn.dataset.inst;
-        document.getElementById(`panel-${inst}`).classList.add("active");
-        send({ type: "set_instrument", instrument: inst });
-      };
+    // ================= engine tabs =================
+    const tabsEl = document.getElementById("tabs");
+    ENGINES.forEach((eng, i) => {
+      const btn = document.createElement("button");
+      btn.className = "tab" + (i === 0 ? " active" : "");
+      btn.dataset.inst = eng.id;
+      btn.innerHTML = `<span>${eng.name}</span><kbd>${eng.key}</kbd>`;
+      btn.onclick = () => selectEngine(i, true);
+      tabsEl.appendChild(btn);
     });
 
-    // Slider -> update_params (full param object, as the server expects).
+    function selectEngine(i, sendMsg) {
+      engineIdx = ((i % ENGINES.length) + ENGINES.length) % ENGINES.length;
+      const eng = ENGINES[engineIdx];
+      document.querySelectorAll(".tab").forEach(b =>
+        b.classList.toggle("active", b.dataset.inst === eng.id));
+      document.querySelectorAll(".panel[id^='panel-']").forEach(p => p.classList.remove("active"));
+      const panel = document.getElementById("panel-" + eng.id);
+      if (panel) panel.classList.add("active");
+      updateBadge();
+      if (sendMsg) send({ type: "set_instrument", instrument: eng.id });
+    }
+
+    function updateBadge() {
+      const eng = ENGINES[engineIdx];
+      const p = presetBank.find(x => x.program === presetIndex);
+      badgeEl.textContent = `${eng.name} · ${String(presetIndex).padStart(3, "0")} ${p ? p.name : ""}`.trim();
+    }
+
+    // ================= sliders (data-param / data-param-arr) =================
+    // Every slider carries data-param="<field>" or data-param-arr="<field>:<idx>"
+    // (engines sharing an InstrumentParams block — e.g. electric_guitar and
+    // rock_guitar on the guitar block — no longer need unique DOM ids).
+    const sliderEls = [...document.querySelectorAll("input[type=range][data-param], input[type=range][data-param-arr]")];
+
+    function sliderField(el) {
+      if (el.dataset.param) return { field: el.dataset.param, idx: -1 };
+      if (el.dataset.paramArr) {
+        const [field, idx] = el.dataset.paramArr.split(":");
+        return { field, idx: parseInt(idx, 10) };
+      }
+      return null; // master_gain / mod_wheel: globals, not InstrumentParams
+    }
+
+    function refreshReadout(el) {
+      const ctl = el.closest(".ctl");
+      const out = ctl ? ctl.querySelector(".val") : null;
+      if (!out) return;
+      const v = parseFloat(el.value);
+      const f = sliderField(el);
+      out.textContent = f && f.field === "piano_detune_cents" ? v.toFixed(1) + " ¢" : v.toFixed(2);
+    }
+
+    function syncSliderFromParams(el) {
+      const { field, idx } = sliderField(el);
+      const v = idx >= 0 ? params[field][idx] : params[field];
+      if (typeof v === "number") { el.value = v; refreshReadout(el); }
+    }
+
     let paramTimer = null;
-    for (const el of document.querySelectorAll("input[type=range]")) {
+    for (const el of sliderEls) {
+      refreshReadout(el);
       el.addEventListener("input", () => {
+        const { field, idx } = sliderField(el);
         const v = parseFloat(el.value);
-        if (scalarParams.includes(el.id)) {
-          params[el.id] = v;
-          if (paramTimer) clearTimeout(paramTimer);
-          paramTimer = setTimeout(() => send({ type: "update_params", params }), 60);
-        } else if (el.id === "master_gain") {
-          send({ type: "set_master_gain", gain: v });
-        } else if (el.id === "mod_wheel") {
-          send({ type: "set_mod_wheel", value: v });
-        }
+        if (idx >= 0) params[field][idx] = v; else params[field] = v;
+        refreshReadout(el);
+        if (paramTimer) clearTimeout(paramTimer);
+        paramTimer = setTimeout(() => send({ type: "update_params", params }), 60);
+      });
+      // Double-click resets this slider to its factory default.
+      el.addEventListener("dblclick", () => {
+        const { field, idx } = sliderField(el);
+        const dv = idx >= 0 ? DEFAULTS[field][idx] : DEFAULTS[field];
+        el.value = dv;
+        if (idx >= 0) params[field][idx] = dv; else params[field] = dv;
+        refreshReadout(el);
+        send({ type: "update_params", params });
       });
     }
 
-    let sustainDown = false;
-    const sustainBtn = document.getElementById("sustain");
+    // Master gain / mod wheel are globals, not InstrumentParams.
+    const gainEl = document.getElementById("master_gain");
+    const modEl = document.getElementById("mod_wheel");
+    gainEl.addEventListener("input", () => {
+      refreshReadout(gainEl);
+      send({ type: "set_master_gain", gain: parseFloat(gainEl.value) });
+    });
+    modEl.addEventListener("input", () => {
+      refreshReadout(modEl);
+      send({ type: "set_mod_wheel", value: parseFloat(modEl.value) });
+    });
+    refreshReadout(gainEl); refreshReadout(modEl);
+
+    // ================= snapshot / telemetry =================
+    let presetBank = [];
+
+    function onSnapshot(s) {
+      // Scalars.
+      for (const k of scalarParams) {
+        if (typeof s.params[k] === "number") params[k] = s.params[k];
+      }
+      // ARRAY FIELDS — the drawbar overwrite fix: sync organ_drawbars_a/b into
+      // the local params object too, so tweaking any slider (which sends the
+      // FULL params object) never resets a loaded Organ / Pipe Organ preset's
+      // drawbars back to the Rust defaults.
+      for (const arrKey of ["organ_drawbars_a", "organ_drawbars_b"]) {
+        if (Array.isArray(s.params[arrKey])) {
+          for (let i = 0; i < 4; i++) {
+            if (typeof s.params[arrKey][i] === "number") params[arrKey][i] = s.params[arrKey][i];
+          }
+        }
+      }
+      for (const el of sliderEls) syncSliderFromParams(el);
+
+      if (typeof s.globals.master_gain === "number") { gainEl.value = s.globals.master_gain; refreshReadout(gainEl); }
+      if (typeof s.globals.mod_wheel === "number") { modEl.value = s.globals.mod_wheel; refreshReadout(modEl); }
+
+      // Engine tab sync (server is authoritative — preset loads switch engines).
+      const idx = ENGINES.findIndex(e => e.id === s.instrument);
+      if (idx >= 0 && idx !== engineIdx) selectEngine(idx, false);
+      else updateBadge();
+
+      tvEl.textContent = s.active_voices;
+      tgEl.textContent = s.gpu_time_us;
+
+      // MIDI input select (rebuild only when the list changes).
+      const ports = Array.isArray(s.midi_ports) ? s.midi_ports : [];
+      const key = ports.join("\u0001");
+      if (key !== lastMidiPorts) {
+        const preserve = s.selected_midi_port || portSel.value || "";
+        portSel.innerHTML = "";
+        if (ports.length === 0) {
+          const opt = document.createElement("option");
+          opt.textContent = "(no MIDI inputs)";
+          opt.disabled = true;
+          portSel.appendChild(opt);
+        } else {
+          for (const p of ports) {
+            const opt = document.createElement("option");
+            opt.value = p; opt.textContent = p;
+            portSel.appendChild(opt);
+          }
+        }
+        lastMidiPorts = key;
+        if (ports.includes(preserve)) portSel.value = preserve;
+      }
+
+      // Preset bank select (category-grouped; rebuild only when it changes).
+      const presets = Array.isArray(s.presets) ? s.presets : [];
+      if (presets.length && presets.length !== lastPresetBank) {
+        presetBank = presets;
+        rebuildPresetSelect();
+        lastPresetBank = presets.length;
+      }
+      if (typeof s.preset_index === "number") {
+        presetIndex = s.preset_index;
+        if (presetSel.value !== String(presetIndex)) presetSel.value = String(presetIndex);
+      }
+      updateBadge();
+    }
+
+    function onTelemetry(msg) {
+      tvEl.textContent = msg.active_voices;
+      tgEl.textContent = msg.gpu_time_us;
+      // Animated L/R peak meters (peak is 0..1-ish; clamp + slight gain).
+      const pl = Math.min(1, Math.max(0, msg.peak_l)) * 100;
+      const pr = Math.min(1, Math.max(0, msg.peak_r)) * 100;
+      peakLEl.style.width = pl + "%";
+      peakREl.style.width = pr + "%";
+    }
+
+    // ================= preset bar =================
+    function rebuildPresetSelect() {
+      presetSel.innerHTML = "";
+      let group = null, cat = null;
+      for (const p of presetBank) {
+        if (p.category !== cat) {
+          cat = p.category;
+          group = document.createElement("optgroup");
+          group.label = cat;
+          presetSel.appendChild(group);
+        }
+        const opt = document.createElement("option");
+        opt.value = String(p.program);
+        opt.textContent = `${String(p.program).padStart(3, "0")} ${p.name}`;
+        opt.dataset.name = p.name.toLowerCase();
+        group.appendChild(opt);
+      }
+      applyPresetFilter();
+    }
+
+    function applyPresetFilter() {
+      const q = presetSearch.value.trim().toLowerCase();
+      let visible = 0;
+      for (const group of presetSel.querySelectorAll("optgroup")) {
+        let groupVisible = 0;
+        for (const opt of group.querySelectorAll("option")) {
+          const show = !q || opt.dataset.name.includes(q) || opt.value === String(presetIndex);
+          opt.style.display = show ? "" : "none";
+          if (show) { groupVisible++; visible++; }
+        }
+        group.style.display = groupVisible ? "" : "none";
+      }
+      presetHint.textContent = q ? `${visible} match${visible === 1 ? "" : "es"}` : "";
+    }
+
+    presetSearch.addEventListener("input", applyPresetFilter);
+    presetSearch.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {          // Esc in the search box: clear + blur
+        presetSearch.value = "";
+        applyPresetFilter();
+        presetSearch.blur();
+        e.stopPropagation();
+      }
+    });
+    presetSel.onchange = () => {
+      const p = parseInt(presetSel.value, 10);
+      if (!Number.isNaN(p)) presetIndex = p; // optimistic; snapshot confirms
+      send({ type: "select_preset", program: p });
+    };
+    document.getElementById("preset_prev").onclick = () => stepPreset(-1);
+    document.getElementById("preset_next").onclick = () => stepPreset(+1);
+
+    function stepPreset(d) {
+      const n = presetBank.length || 128;
+      const next = ((presetIndex + d) % n + n) % n;   // wrap 0..127
+      // Optimistic local advance so rapid [ / ] presses compose correctly;
+      // the next state_snapshot remains authoritative.
+      presetIndex = next;
+      if (presetSel.value !== String(next)) presetSel.value = String(next);
+      updateBadge();
+      send({ type: "select_preset", program: next });
+    }
+
+    // ================= sustain / panic / MIDI =================
     sustainBtn.onclick = () => {
       sustainDown = !sustainDown;
       sustainBtn.textContent = `Sustain: ${sustainDown ? "ON" : "OFF"}`;
@@ -291,23 +688,181 @@
       send({ type: "set_sustain", down: sustainDown });
     };
     document.getElementById("panic").onclick = () => send({ type: "panic" });
-    const portSel = document.getElementById("midi_port");
     portSel.onchange = () => { const v = portSel.value; if (v) send({ type: "select_midi_port", name: v }); };
-    const presetSelEl = document.getElementById("preset_sel");
-    presetSelEl.onchange = () => send({ type: "select_preset", program: parseInt(presetSelEl.value, 10) });
     document.getElementById("midi_refresh").onclick = () => send({ type: "refresh_midi_ports" });
 
-    const notes = [60, 62, 64, 65, 67, 69, 71, 72];
-    const labels = ["C4", "D4", "E4", "F4", "G4", "A4", "B4", "C5"];
-    const kb = document.getElementById("keyboard");
-    notes.forEach((n, idx) => {
-      const btn = document.createElement("button");
-      btn.className = "key"; btn.textContent = labels[idx];
-      btn.onmousedown = () => send({ type: "note_on", note: n, velocity: 100 });
-      btn.onmouseup = () => send({ type: "note_off", note: n });
-      btn.onmouseleave = () => send({ type: "note_off", note: n });
-      kb.appendChild(btn);
+    // ================= chromatic test keyboard (2 octaves) =================
+    // White keys: C D E F G A B per octave (14 across 2 octaves); black keys
+    // C# D# F# G# A# overlaid. Computer-key row: A W S E D F T G Y H U J K =
+    // chromatic C..C at the current octave.
+    const WHITE = [
+      { pc: 0, n: "C" }, { pc: 2, n: "D" }, { pc: 4, n: "E" }, { pc: 5, n: "F" },
+      { pc: 7, n: "G" }, { pc: 9, n: "A" }, { pc: 11, n: "B" },
+    ];
+    const BLACK = [
+      { pc: 1, after: 0 }, { pc: 3, after: 1 }, { pc: 6, after: 3 },
+      { pc: 8, after: 4 }, { pc: 10, after: 5 },
+    ];
+    const ROW_KEYS = ["a", "w", "s", "e", "d", "f", "t", "g", "y", "h", "u", "j", "k"];
+    let octave = 4;                       // C4 base
+    const heldKeys = new Set();           // computer-keyboard held notes
+    const keyEls = new Map();             // midi note -> element(s)
+
+    const kbEl = document.getElementById("keyboard");
+    const octLabel = document.getElementById("oct_label");
+
+    function noteName(n) {
+      const names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+      return names[n % 12] + (Math.floor(n / 12) - 1);
+    }
+
+    function buildKeyboard() {
+      kbEl.innerHTML = "";
+      keyEls.clear();
+      const base = (octave + 1) * 12;    // C of the current octave (C4 = 60)
+      const WW = 100 / 14;               // white-key width (%) — 14 across 2 octaves
+      for (let o = 0; o < 2; o++) {
+        WHITE.forEach((w, wi) => {
+          const n = base + o * 12 + w.pc;
+          const el = document.createElement("div");
+          el.className = "wkey";
+          el.style.left = (o * 7 + wi) * WW + "%";
+          el.textContent = noteName(n);
+          el.dataset.note = n;
+          kbEl.appendChild(el);
+          if (!keyEls.has(n)) keyEls.set(n, []);
+          keyEls.get(n).push(el);
+          bindKey(el, n);
+        });
+      }
+      for (let o = 0; o < 2; o++) {
+        BLACK.forEach(b => {
+          const n = base + o * 12 + b.pc;
+          const el = document.createElement("div");
+          el.className = "bkey";
+          // Black key centered on the boundary between white keys after/after+1
+          // (margin-left: -3.75% in CSS centers the 7.5%-wide key on `left`).
+          el.style.left = ((o * 7 + b.after + 1) * WW) + "%";
+          el.textContent = noteName(n);
+          el.dataset.note = n;
+          kbEl.appendChild(el);
+          if (!keyEls.has(n)) keyEls.set(n, []);
+          keyEls.get(n).push(el);
+          bindKey(el, n);
+        });
+      }
+      octLabel.textContent = "Octave C" + octave;
+    }
+
+    function bindKey(el, n) {
+      const down = (e) => { e.preventDefault(); highlight(n, true); send({ type: "note_on", note: n, velocity: 100 }); };
+      const up = () => { highlight(n, false); send({ type: "note_off", note: n }); };
+      el.addEventListener("mousedown", down);
+      el.addEventListener("mouseup", up);
+      el.addEventListener("mouseleave", () => { if (el.classList.contains("on")) up(); });
+      el.addEventListener("touchstart", down, { passive: false });
+      el.addEventListener("touchend", up);
+    }
+
+    function highlight(n, on) {
+      const els = keyEls.get(n);
+      if (els) els.forEach(el => el.classList.toggle("on", on));
+    }
+
+    function setOctave(o) {
+      const next = Math.min(6, Math.max(2, o));   // clamp C2..C6
+      if (next === octave) return;
+      // Release anything held from the old octave before rebuilding.
+      for (const k of heldKeys) send({ type: "note_off", note: k });
+      heldKeys.clear();
+      octave = next;
+      buildKeyboard();
+    }
+    document.getElementById("oct_down").onclick = () => setOctave(octave - 1);
+    document.getElementById("oct_up").onclick = () => setOctave(octave + 1);
+    buildKeyboard();
+
+    // ================= global keyboard hotkeys =================
+    // Ignore when typing in an input/select (the preset search box handles its
+    // own Esc). Note triggers ignore e.repeat.
+    const ENGINE_BY_CODE = {
+      Digit1: 0, Digit2: 1, Digit3: 2, Digit4: 3, Digit5: 4, Digit6: 5,
+      Digit7: 6, Digit8: 7, Digit9: 8, Digit0: 9,
+      Minus: 10, Equal: 11,
+    };
+
+    window.addEventListener("keydown", (e) => {
+      const t = e.target;
+      if (t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA")) return;
+
+      // Shift+1..4 -> preset-bank engines 12..15.
+      if (e.shiftKey && /^Digit[1-4]$/.test(e.code)) {
+        selectEngine(12 + (parseInt(e.code.slice(5), 10) - 1), true);
+        e.preventDefault();
+        return;
+      }
+      if (e.shiftKey && e.code === "BracketLeft")  { selectEngine(engineIdx - 1, true); e.preventDefault(); return; }
+      if (e.shiftKey && e.code === "BracketRight") { selectEngine(engineIdx + 1, true); e.preventDefault(); return; }
+
+      if (!e.shiftKey) {
+        // 1..9, 0, -, = -> engines 0..11.
+        if (e.code in ENGINE_BY_CODE) { selectEngine(ENGINE_BY_CODE[e.code], true); e.preventDefault(); return; }
+        // [ / ] -> preset prev / next (wrap).
+        if (e.code === "BracketLeft")  { stepPreset(-1); e.preventDefault(); return; }
+        if (e.code === "BracketRight") { stepPreset(+1); e.preventDefault(); return; }
+      }
+
+      switch (e.key) {
+        case "/":
+          presetSearch.focus();
+          presetSearch.select();
+          e.preventDefault();
+          return;
+        case " ":
+          sustainBtn.click();          // toggle sustain (single path, no double-fire)
+          e.preventDefault();
+          return;
+        case "Escape":
+          send({ type: "panic" });
+          return;
+        case "z": case "Z":
+          setOctave(octave - 1); return;
+        case "x": case "X":
+          setOctave(octave + 1); return;
+      }
+
+      // Chromatic row A W S E D F T G Y H U J K -> C..C at the current octave.
+      const rk = ROW_KEYS.indexOf(e.key.toLowerCase());
+      if (rk >= 0 && !e.repeat && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        const n = (octave + 1) * 12 + rk;
+        if (!heldKeys.has(n)) {
+          heldKeys.add(n);
+          highlight(n, true);
+          send({ type: "note_on", note: n, velocity: 100 });
+        }
+        e.preventDefault();
+      }
     });
+
+    window.addEventListener("keyup", (e) => {
+      const rk = ROW_KEYS.indexOf(e.key.toLowerCase());
+      if (rk >= 0) {
+        const n = (octave + 1) * 12 + rk;
+        if (heldKeys.delete(n)) {
+          highlight(n, false);
+          send({ type: "note_off", note: n });
+        }
+      }
+    });
+
+    // Release held computer keys if the window loses focus (stuck-note guard).
+    window.addEventListener("blur", () => {
+      for (const n of heldKeys) { send({ type: "note_off", note: n }); highlight(n, false); }
+      heldKeys.clear();
+    });
+
+    // ================= go =================
+    connect();
   </script>
 </body>
 </html>
