@@ -291,15 +291,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             prev_raw = sig_tmp[s - 1u];
         }
         // Preamp stage: asymmetric tube transfer (even harmonics) +
-        // band-limited saturation, per channel.
-        let pu = prev_raw.x * drive;
-        let pu_asym = pu + 0.20 * (pu * pu) / (1.0 + abs(pu));
+        // band-limited saturation, per channel — each channel's ADAA
+        // divided-difference interval uses ITS OWN previous-sample
+        // reference (prev_raw.y for the right channel).
+        let pu_l = prev_raw.x * drive;
+        let pu_r = prev_raw.y * drive;
+        let pu_asym_l = pu_l + 0.20 * (pu_l * pu_l) / (1.0 + abs(pu_l));
+        let pu_asym_r = pu_r + 0.20 * (pu_r * pu_r) / (1.0 + abs(pu_r));
         let u_l = dry.x * drive;
         let u_r = dry.y * drive;
         let uas_l = u_l + 0.20 * (u_l * u_l) / (1.0 + abs(u_l));
         let uas_r = u_r + 0.20 * (u_r * u_r) / (1.0 + abs(u_r));
-        let s1_l = adaa_tanh(uas_l, pu_asym);
-        let s1_r = adaa_tanh(uas_r, pu_asym);
+        let s1_l = adaa_tanh(uas_l, pu_asym_l);
+        let s1_r = adaa_tanh(uas_r, pu_asym_r);
         // Power stage: output saturation + level trim (bounded, no DC ramp —
         // the master DC blocker downstream is the backstop).
         let p_gain = 1.2 + params.guitar_drive * 1.4;
