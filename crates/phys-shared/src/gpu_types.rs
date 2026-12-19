@@ -51,7 +51,7 @@ impl InstrumentKind {
             Self::PipeOrgan => "Pipe Organ (Additive Flue/Reed Stops + Chiff)",
             Self::TechnoVa => "Techno VA Synth (PolyBLEP Supersaw + Resonant LP)",
             Self::TechnoFm => "Techno FM Synth (2-Op FM + Phase Feedback)",
-            Self::RockGuitar => "Rock Guitar (High-Gain KS + ADAA Cascade)",
+            Self::RockGuitar => "Rock Guitar (Humbucker KS + Shared Plexi Bus)",
         }
     }
 }
@@ -96,7 +96,8 @@ impl Default for GlobalUniforms {
 ///                 buzz = resonance + grit, tremolo = detune spread)
 ///   TechnoFm   -> mallet block (hardness = FM index, decay = modulator env,
 ///                 inharmonic = ratio, tremolo = phase feedback)
-///   RockGuitar -> guitar block (identical semantics; drive = ADAA cascade)
+///   RockGuitar -> guitar block (identical semantics; drive = shared Plexi
+///                 bus-amp depth in fx_mix)
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable, Serialize, Deserialize)]
 pub struct InstrumentParams {

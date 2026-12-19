@@ -9,7 +9,9 @@ use crate::gpu_types::{InstrumentKind, IR_LEN, IR_LEN_MAX, SAMPLE_RATE};
 /// uses only the first `IR_LEN` (256) taps — a short cab / body / plate IR — with the
 /// remainder left zero (the shader's FIR loop bound matches, so the zeros are never
 /// read). P6: the short IRs additionally carry a deterministic sparse-reflection
-/// scatter (dense early reflections) under their modal body response.
+/// scatter (dense early reflections) under their modal body response — EXCEPT the
+/// piano soundboard and the two guitar cabs (the scatter would bypass their
+/// speaker-cone rolloff).
 pub fn generate_ir(instrument: InstrumentKind) -> [f32; IR_LEN_MAX] {
     let mut ir = [0.0_f32; IR_LEN_MAX];
     ir[0] = 0.35; // Direct path
@@ -19,13 +21,17 @@ pub fn generate_ir(instrument: InstrumentKind) -> [f32; IR_LEN_MAX] {
             // Grand Piano Spruce Soundboard: warm low-mid body resonances + dense wooden
             // reflections. Decay rates are tuned so the slowest (low) modes ring across
             // the FULL 2048-tap window (~43 ms) while upper partials die faster — no
-            // mid-decay truncation at the buffer edge.
+            // mid-decay truncation at the buffer edge. The two upper SPRUCE brilliance
+            // modes (2650 / 4100 Hz) preserve the upper-register concert-grand sparkle
+            // the soundboard radiates (Bright Concert Grand relies on them).
             let modes = [
                 (110.0, 0.25, 0.9960),
                 (235.0, 0.32, 0.9940),
                 (440.0, 0.22, 0.9910),
                 (890.0, 0.16, 0.9870),
                 (1750.0, 0.10, 0.9820),
+                (2650.0, 0.09, 0.976),
+                (4100.0, 0.06, 0.970),
             ];
             synth_modal_ir(&mut ir, &modes);
         }
@@ -190,18 +196,30 @@ pub fn generate_ir(instrument: InstrumentKind) -> [f32; IR_LEN_MAX] {
             synth_modal_ir(&mut ir[..IR_LEN], &modes);
         }
         InstrumentKind::RockGuitar => {
-            // High-gain 4x12 cab: bigger thump + aggressive presence peak than
-            // the clean guitar cab, same steep tweeter rolloff (2-pass MA).
+            // Close-miked 4x12 Celestion Greenback cab (Plexi stack): strong
+            // 105 Hz thump, 1.45k/2.45k presence bark, 3.6k grit peak. The
+            // direct mic tap is lowered to 0.25 BEFORE filtering so the dry
+            // spike never bypasses the speaker-cone rolloff.
             let modes = [
-                (105.0, 0.46, 0.93),
-                (340.0, 0.24, 0.90),
-                (1250.0, 0.32, 0.87),
-                (2400.0, 0.32, 0.83),
-                (3900.0, 0.15, 0.77),
+                (105.0, 0.50, 0.94),
+                (320.0, 0.16, 0.90),
+                (1450.0, 0.34, 0.88),
+                (2450.0, 0.38, 0.85),
+                (3600.0, 0.16, 0.78),
             ];
             synth_modal_ir(&mut ir[..IR_LEN], &modes);
-            for _ in 0..2 {
-                let mut prev = ir[0];
+            ir[0] = 0.25; // Direct path (pre speaker-cone filter)
+            // 4-pass speaker-cone low-pass across the ENTIRE IR: a real 12"
+            // guitar speaker rolls everything above ~5 kHz off steeply, so
+            // amp fizz never leaks through the cab. The tail takes 2-tap
+            // moving averages; the direct tap rides a 1-pole
+            // (y = 0.38*x + 0.62*y_prev) per pass so it is filtered too.
+            let mut direct_prev = 0.0_f32;
+            for _ in 0..4 {
+                let direct = 0.38 * ir[0] + 0.62 * direct_prev;
+                direct_prev = direct;
+                ir[0] = direct;
+                let mut prev = direct;
                 for x in &mut ir[1..IR_LEN] {
                     let cur = *x;
                     *x = 0.5 * (cur + prev);
@@ -215,7 +233,14 @@ pub fn generate_ir(instrument: InstrumentKind) -> [f32; IR_LEN_MAX] {
     // modal body response of every short (cab/body/plate) IR, so the FIR
     // convolution carries room density instead of a pure EQ curve. The piano
     // soundboard stays a pure modal model (its full-length tail IS the body).
-    if instrument != InstrumentKind::Piano {
+    // GUITAR CAB EXCLUSION: the scatter injects unfiltered 6-24 kHz noise
+    // AFTER the speaker-cone low-pass — it would bypass the cab rolloff and
+    // re-introduce exactly the HF fizz the cone filter exists to kill. The
+    // two guitar cabs (and the piano) keep their pure modal response.
+    if !matches!(
+        instrument,
+        InstrumentKind::Piano | InstrumentKind::ElectricGuitar | InstrumentKind::RockGuitar
+    ) {
         add_dense_reflections(&mut ir[..IR_LEN], instrument as u32 + 1);
     }
 

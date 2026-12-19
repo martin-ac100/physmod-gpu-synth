@@ -555,9 +555,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // a gentle register-scaled pole (upper partials now decay faster
             // than the fundamental — no DC runaway by construction), (3) the
             // 79%-white-noise exciter replaced by a period-proportional,
-            // velocity-scaled 2-pole felt hammer (TREBLE FIX: contact width
-            // 0.38..0.90 string periods keeps the sin^2 pulse's spectral null
-            // off the fundamental — the old fixed width null-ed ON A5's f0).
+            // velocity-AND-hardness-scaled 1-pole felt hammer (BRIGHTNESS FIX:
+            // contact width 0.88..0.22 effective-string periods keeps the
+            // sin^2 pulse's spectral null off the fundamental — the old fixed
+            // width null-ed ON A5's f0).
             // See piano_harmonics_decay_faster_than_fundamental and
             // piano_register_loudness_balance.
             let v_detune = voice_micro_detune(v_idx);
@@ -627,43 +628,47 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (v.exciter_samples > 0u) {
                 v.exciter_samples -= 1u;
             }
-            // HARPSICHORD FIX 3: velocity-scaled 2-pole FELT hammer — replaces
-            // the unfiltered white-noise exciter (79% of the old kick was
-            // full-band noise at default hardness, feeding every partial
-            // equally: bright, clanky, harpsichord-like). TREBLE FIX: the
-            // contact width is PERIOD-PROPORTIONAL — 0.90..0.38 string periods
-            // across velocity (hard = short, soft = long, Weinreich), capped
-            // at 240 samples (bass hammers are heavy) and 6 (top treble). A
-            // sin^2 (Hann) pulse of width W has its first spectral NULL at
-            // 2/W cycles/sample: the old fixed width (104 samples at v=0.9)
-            // put that null at 923 Hz — ON A5's 880 Hz fundamental — and the
-            // top octave went quiet. Scaling W to the period parks the null at
-            // 2.2..5.3x f0 (4.6x at v=0.9), never on the fundamental. The
-            // impulse is a smooth sin^2 felt bump with only 15% noise,
-            // lowpassed by 2 cascaded 1-pole stages (states: phase_sub /
-            // phase_sup — legacy unison fields, unused by Piano) whose cutoff
-            // opens with velocity and hammer hardness -> a -12 dB/oct felt
-            // rolloff. The filter runs EVERY sample (not just inside the pulse
-            // gate) so its tail rings smoothly into the string instead of
-            // cutting off.
+            // BRIGHTNESS FIX (AC/DC-grade concert grand): the felt hammer's
+            // contact width and felt cutoff now key off BOTH velocity AND
+            // piano_hammer_hardness — a hard hammer is effectively a faster
+            // strike (narrower pulse -> more upper harmonics) AND opens the
+            // felt filter wider, so Bright Concert Grand (hardness 0.95) is
+            // genuinely bright while Felt Piano (hardness 0.12) stays warm
+            // and muted. The old model coupled only velocity, so hardness
+            // barely colored the strike.
+            //   - eff_vel = v * (0.55 + 0.65*hard): hammer mass/stiffness
+            //     scales the EFFECTIVE strike speed.
+            //   - pulse_w = pa * mix(0.88, 0.22, eff_vel): period-
+            //     proportional contact width (hard = short, soft = long,
+            //     Weinreich), capped 4..220 samples. A sin^2 (Hann) pulse of
+            //     width W has its first spectral NULL at 2/W cycles/sample —
+            //     period-proportional W keeps the null off the fundamental at
+            //     every register (the old fixed width null-ed ON A5's f0).
+            //   - felt crispness scales with hard*hard: the noise component
+            //     of the strike (the "felt grain") grows only for hard hammers.
+            //   - ONE 1-pole felt filter (state phase_sub, a legacy unison
+            //     field) instead of the old dark 2-pole cascade: cutoff
+            //     base_freq * mix(1.8, 18.0, eff_vel*hard), clamped 320 Hz ..
+            //     14.5 kHz — a -6 dB/oct felt rolloff that lets hard hammers
+            //     through to the 14 kHz sparkle while soft felt stays sub-1 kHz
+            //     warm. The filter runs EVERY sample so its tail rings smoothly
+            //     into the string instead of cutting off.
+            let hard = clamp(params.piano_hammer_hardness, 0.05, 1.0);
+            let eff_vel = clamp(v.velocity * (0.55 + 0.65 * hard), 0.05, 1.0);
             var felt_raw = 0.0;
-            let pulse_w = clamp(pa * mix(0.90, 0.38, v.velocity), 6.0, 240.0);
+            let pulse_w = clamp(pa * mix(0.88, 0.22, eff_vel), 4.0, 220.0);
             let t_p = f32(v.age_samples) / pulse_w;
             if (t_p < 1.0) {
                 let rnd = next_rand(v.rng_state);
                 v.rng_state = rnd.state;
                 let s = sin(TWO_PI * 0.5 * t_p);
                 let env = s * s;
-                felt_raw = (0.85 * env + 0.15 * rnd.value * env * params.piano_hammer_hardness) * v.velocity * 0.85;
+                felt_raw = (0.82 * env + (0.08 + 0.34 * hard * hard) * rnd.value * env) * v.velocity * 0.90;
             }
-            // TREBLE FIX: upper clamp 6200 -> 10500 Hz — C6-C8 fortissimo
-            // strikes compute fc_ham up to ~17 kHz and would otherwise be
-            // felt-smothered; the natural treble ping survives.
-            let fc_ham = clamp(base_freq * mix(1.6, 11.0, v.velocity * (0.35 + 0.65 * params.piano_hammer_hardness)), 260.0, 10500.0);
+            let fc_ham = clamp(base_freq * mix(1.8, 18.0, eff_vel * hard), 320.0, 14500.0);
             let a_ham = exp(-TWO_PI * fc_ham * inv_sr);
             v.phase_sub = mix(felt_raw, v.phase_sub, a_ham);
-            v.phase_sup = mix(v.phase_sub, v.phase_sup, a_ham);
-            let exciter = v.phase_sup;
+            let exciter = v.phase_sub;
 
             // P4: Weinreich hammer-string coupling. While the hammer is still
             // in contact with the string after the strike, its inertia loads
@@ -1665,9 +1670,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // are AC sines, noise is zero-mean). Reuses the ORGAN param block:
             // drawbars = pipe stops, percussion = chiff amount.
             let gate_level = f32(v.gate);
-            // Speech envelope: fast chiff attack (~6 ms time constant), quick
-            // pipe release (~3.5 ms) — pipes speak and stop fast.
-            let env_rate = select(0.006, 0.0035, v.gate == 1u);
+            // Windchest speech: a slower, authentic swell rather than an
+            // instant Hammond-style click. The chiff transient still provides
+            // the initial pipe speech; the main rank follows the wind pressure.
+            let env_rate = select(0.0018, 0.0012, v.gate == 1u);
             v.env_level = mix(v.env_level, gate_level, env_rate);
 
             // Pipe speech transient: pitch starts ~12 cents sharp (wind
@@ -1679,6 +1685,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
             v.phase_main = fract(v.phase_main + freq_eff * inv_sr);
             let p = v.phase_main * TWO_PI;
+            // A second, slightly sharp rank (+2.4 cents) for the upper stops.
+            // Its independent phase prevents the cathedral chord from becoming
+            // a phase-locked Hammond-like tonewheel stack.
+            v.phase_sub = fract(v.phase_sub + freq_eff * 1.0014 * inv_sr);
+            let p_chorus = v.phase_sub * TWO_PI;
 
             // 9 pipe stops (16' .. mixture) with the flue tilt: higher partials
             // carry progressively less energy (0.50 at the top stop vs 1.00 at
@@ -1686,13 +1697,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             var sum = 0.0;
             sum += sin(p * foldback_ratio(base_freq, 0.5)) * params.organ_drawbars_a.x * 1.00;
             sum += sin(p * foldback_ratio(base_freq, 1.0)) * params.organ_drawbars_a.y * 0.92;
-            sum += sin(p * foldback_ratio(base_freq, 2.0)) * params.organ_drawbars_a.z * 0.85;
+            // 4', 2', and the mixture receive the detuned chorus rank; the
+            // lower flue ranks remain coherent so the chorus stays audible
+            // without turning the whole organ into a detuned synth pad.
+            sum += mix(sin(p * foldback_ratio(base_freq, 2.0)),
+                sin(p_chorus * foldback_ratio(base_freq, 2.0)), 0.42)
+                * params.organ_drawbars_a.z * 0.85;
             sum += sin(p * foldback_ratio(base_freq, 3.0)) * params.organ_drawbars_a.w * 0.78;
-            sum += sin(p * foldback_ratio(base_freq, 4.0)) * params.organ_drawbars_b.x * 0.72;
+            sum += mix(sin(p * foldback_ratio(base_freq, 4.0)),
+                sin(p_chorus * foldback_ratio(base_freq, 4.0)), 0.42)
+                * params.organ_drawbars_b.x * 0.72;
             sum += sin(p * foldback_ratio(base_freq, 5.0)) * params.organ_drawbars_b.y * 0.66;
             sum += sin(p * foldback_ratio(base_freq, 6.0)) * params.organ_drawbars_b.z * 0.61;
             sum += sin(p * foldback_ratio(base_freq, 8.0)) * params.organ_drawbars_b.w * 0.55;
-            sum += sin(p * foldback_ratio(base_freq, 10.0)) * params.organ_drawbar_9 * 0.50;
+            sum += mix(sin(p * foldback_ratio(base_freq, 10.0)),
+                sin(p_chorus * foldback_ratio(base_freq, 10.0)), 0.42)
+                * params.organ_drawbar_9 * 0.50;
+
+            // Reed/Tuba stops get a gentle symmetric odd-harmonic bite. Keep
+            // the blend below 0.5 so flue stops retain their pure pipe tone;
+            // tanh is odd, so this adds harmonics without adding DC.
+            let reed_amount = smoothstep(0.55, 1.25,
+                params.organ_drawbars_b.x + params.organ_drawbars_b.y) * 0.45;
+            let reed_buzz = tanh(sum * (1.0 + params.organ_percussion * 1.2));
+            sum = mix(sum, reed_buzz, reed_amount);
 
             // Chiff: noise burst at pipe speech (first ~15 ms), velocity-
             // scaled, amount tracked by the percussion param.
@@ -1721,8 +1749,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // env length, buzz -> resonance + drive grit, tremolo -> detune
             // spread. Presets set ir_mix = 0.0 (synths stay punchy/dry).
             let gate_level = f32(v.gate);
-            // Snappy amp envelope: ~0.15 ms attack, ~10 ms release (stabs).
-            let env_rate = select(0.010, 0.15, v.gate == 1u);
+            // Pad/stab envelope scaling: long, slow swells for pads and snappy
+            // attacks/releases for stabs, 303s, and plucks.
+            let is_pad = smoothstep(0.65, 0.82, params.rhodes_decay);
+            let att_rate = mix(0.15, 0.00045, is_pad);
+            let rel_rate = mix(0.010, 0.0007, is_pad);
+            let env_rate = select(rel_rate, att_rate, v.gate == 1u);
             v.env_level = mix(v.env_level, gate_level, env_rate);
 
             // Filter envelope: log-cutoff sweep from the top down, length set
@@ -1744,18 +1776,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let sa1 = 2.0 * r * cos(wc);
             let sa2 = r * r;
 
-            // Supersaw spread: tremolo param widens the 5-saw detune.
-            let spread = 0.004 + params.rhodes_tremolo * 0.020;
-            let dt = base_freq * 1.03 * inv_sr;   // covers the widest detune
+            // Four independent detuned saws live in modal_y3 (unused by this
+            // engine elsewhere). Advancing each phase at its own ratio makes
+            // real beating/swirl; static offsets on one phase cannot do that.
+            // The center saw and the -1 octave sub square complete the voice.
+            let det = 0.002 + params.rhodes_tremolo * 0.022;
             v.phase_main = fract(v.phase_main + base_freq * inv_sr);
             v.phase_sub = fract(v.phase_sub + base_freq * 0.5 * inv_sr);
+            v.modal_y3.x = fract(v.modal_y3.x + base_freq * (1.0 - det) * inv_sr);
+            v.modal_y3.y = fract(v.modal_y3.y + base_freq * (1.0 - det * 0.37) * inv_sr);
+            v.modal_y3.z = fract(v.modal_y3.z + base_freq * (1.0 + det * 0.41) * inv_sr);
+            v.modal_y3.w = fract(v.modal_y3.w + base_freq * (1.0 + det * 1.03) * inv_sr);
 
-            var osc = 0.0;
-            osc += poly_saw(fract(v.phase_main - spread), dt);
-            osc += poly_saw(fract(v.phase_main - spread * 0.5), dt);
-            osc += poly_saw(v.phase_main, dt);
-            osc += poly_saw(fract(v.phase_main + spread * 0.5), dt);
-            osc += poly_saw(fract(v.phase_main + spread), dt);
+            var osc = poly_saw(v.modal_y3.x, base_freq * (1.0 - det) * inv_sr);
+            osc += poly_saw(v.modal_y3.y, base_freq * (1.0 - det * 0.37) * inv_sr);
+            osc += poly_saw(v.modal_y3.z, base_freq * (1.0 + det * 0.41) * inv_sr);
+            osc += poly_saw(v.modal_y3.w, base_freq * (1.0 + det * 1.03) * inv_sr);
+            osc += poly_saw(v.phase_main, base_freq * inv_sr);
             osc += poly_square(v.phase_sub, base_freq * 0.5 * inv_sr) * 0.55;
 
             // DC blocker on the filter input: the resonator's DC gain is
@@ -1767,7 +1804,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             v.modal_y1.z = osc;
             v.modal_y1.w = dc_in;
 
-            let lp = dc_in + sa1 * v.modal_y1.x - sa2 * v.modal_y1.y;
+            // Soft-limit the resonator state as well as its output. At high
+            // buzz the resonant peak compresses into a clean squelch instead
+            // of ringing up; the preceding DC blocker keeps that limiting from
+            // charging a DC offset.
+            let lp_raw = dc_in + sa1 * v.modal_y1.x - sa2 * v.modal_y1.y;
+            let lp = tanh(lp_raw);
             v.modal_y1.y = v.modal_y1.x;
             v.modal_y1.x = lp;
 
@@ -1794,7 +1836,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // inharmonic -> ratio (0.5 sub-bass .. 3.0 metallic bell),
             // tremolo -> phase feedback depth. Presets set ir_mix = 0.0.
             let gate_level = f32(v.gate);
-            let env_rate = select(0.03, 0.30, v.gate == 1u);
+            // Short decays snap off; long FM bells/EP decays ring out.
+            let rel_rate = mix(0.012, 0.0012, params.mallet_decay);
+            let env_rate = select(rel_rate, 0.30, v.gate == 1u);
             v.env_level = mix(v.env_level, gate_level, env_rate);
 
             // Ratio with Nyquist foldback (same fold as Hammond/Rhodes): the
@@ -1806,39 +1850,47 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let idx_rate = 2.0 + (1.0 - params.mallet_decay) * 10.0;
             let idx = params.mallet_hardness * (0.35 + 5.65 * exp(-tf_fm * idx_rate));
 
-            // Bounded phase feedback: the carrier increment is scaled by
-            // (1 + 0.5 * tremolo * mod_prev) with mod_prev in [-1, 1] — the
-            // increment stays within +/-50% of nominal, a contraction (no
-            // runaway). State: modal_y1.x = previous modulator sample.
+            // Modulator self-feedback: modal_y1.x is the previous modulator
+            // sample. This is phase feedback, not carrier pitch drift.
             v.phase_sub = fract(v.phase_sub + ratio * base_freq * inv_sr);
-            let m_out = sin(v.phase_sub * TWO_PI);
-            let fb = 1.0 + 0.5 * params.mallet_tremolo * v.modal_y1.x;
+            let m_phase = v.phase_sub * TWO_PI
+                + params.mallet_tremolo * 1.6 * v.modal_y1.x;
+            let m_out = sin(m_phase);
             v.modal_y1.x = m_out;
-            v.phase_main = fract(v.phase_main + base_freq * fb * inv_sr);
 
-            sample = sin(v.phase_main * TWO_PI) * 0.50 * v.env_level;
+            // Nominal-pitch carrier with the actual FM phase modulation. The
+            // previously computed idx now shapes the spectrum instead of being
+            // dead code, so the FM presets no longer collapse to a plain sine.
+            v.phase_main = fract(v.phase_main + base_freq * inv_sr);
+            let carrier = sin(v.phase_main * TWO_PI + idx * m_out);
+            sample = carrier * 0.50 * v.env_level;
             if (v.gate == 0u && v.env_level < 0.001) {
                 v.is_active = 0u;
             }
 
         } else if (v.instrument == 15u) {
-            // ==================== 15: ROCK GUITAR (high-gain KS + 3-stage ADAA cascade) ====================
+            // ==================== 15: ROCK GUITAR (bright humbucker KS -> shared Plexi bus) ====================
             // Same extended-Karplus-Strong waveguide as the Electric Guitar
             // (Thiran reads, age guards, damper LP, register T60 law) with a
             // LONGER sustain (hold 9.5 s bass -> 2.8 s treble — the high-gain
-            // amp feeds string energy back) and a 3-stage ADAA gain cascade
-            // instead of the single tube preamp: asymmetric preshape (even
-            // harmonics) -> soft-knee interstage compressor -> output power
-            // stage. Every saturation is ADAA (divided-difference tanh,
-            // bounded in (-1, 1)) so no fold-back harmonics; states ride in
-            // modal_y1.x/.y (unused elsewhere in this branch, zeroed at
-            // allocation).
+            // amp feeds string energy back). AC/DC Marshall Plexi topology:
+            // the PER-VOICE chain is deliberately LIGHT — a bright string loop
+            // (low damper pole so harmonics survive into the amp), a full
+            // fundamental at the bridge humbucker tap, and only gentle
+            // humbucker compression. The real crunch happens on the SUMMED
+            // chord in fx_mix.wgsl (shared bus amp: preamp + power stage), so
+            // power chords intermodulate like a real amp, then the 4x12
+            // Greenback cab IR shapes the result. Per-voice 25x clipping was
+            // removed: it buzzsaw-ed each string in isolation and killed the
+            // chord intermodulation.
             let v_detune = voice_micro_detune(v_idx);
             let stretch = strike_pitch_stretch(v.velocity, v.age_samples, sr);
             let freq_eff = base_freq * v_detune * stretch;
             let period_target = clamp(sr / freq_eff, 4.0, f32(DELAY_LEN - 4u));
             let w_fund = TWO_PI * freq_eff * inv_sr;
-            let lp_alpha = clamp(0.08 + params.guitar_damping * 0.55, 0.05, 0.85);
+            // BRIGHT STRING LOOP: a light damper pole so the humbucker sees
+            // full harmonic content — the amp (fx_mix bus) supplies the grind.
+            let lp_alpha = clamp(0.03 + params.guitar_damping * 0.35, 0.025, 0.55);
             let tau_comp = lp_phase_delay(lp_alpha, w_fund);
             let period = max(4.0, period_target - tau_comp);
 
@@ -1865,26 +1917,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             delay_lines[dl_base + v.write_pos] = next_val;
             v.write_pos = (v.write_pos + 1u) & DELAY_MASK;
 
-            sample = next_val - pickup_tap * 0.60;
+            // Bridge humbucker tap: full, punchy fundamental (0.85 direct
+            // component minus the 0.32 pickup comb notch).
+            sample = next_val * 0.85 - pickup_tap * 0.32;
 
-            // 3-stage ADAA cascade (high-gain stack):
-            let drive = 1.0 + params.guitar_drive * 24.0;
-            let u = sample * drive;
-            // Stage 1 — asymmetric tube preshape (stronger than the clean
-            // guitar's 0.15: rock grind) + band-limited saturation.
-            let u1 = u + 0.22 * (u * u) / (1.0 + abs(u));
-            let u1_prev = select(u1, v.modal_y1.x, v.age_samples > 1u);
-            v.modal_y1.x = u1;
-            let s1 = adaa_tanh(u1, u1_prev);
-            // Stage 2 — soft-knee interstage compressor (tames preshape peaks
-            // before the output stage).
-            let s2 = s1 / (1.0 + abs(s1) * 0.45);
-            let in3 = s2 * 1.5;
-            let in3_prev = select(in3, v.modal_y1.y * 1.5, v.age_samples > 1u);
-            v.modal_y1.y = s2;
-            // Stage 3 — output power stage; /sqrt(drive) level preservation.
-            let s3 = adaa_tanh(in3, in3_prev);
-            sample = s3 * 0.85 / sqrt(drive);
+            // Light per-string humbucker compression ONLY — the real Marshall
+            // Plexi crunch is applied to the SUMMED chord by the shared bus
+            // amp in fx_mix.wgsl (preamp + power stage), then the 4x12
+            // Greenback cab IR. Per-voice 25x clipping buzzsaw-ed each string
+            // in isolation and destroyed power-chord intermodulation.
+            sample = tanh(sample * 1.4) * 0.75;
 
             v.energy = mix(v.energy, abs(sample), 0.008);
             if (v.gate == 0u && v.energy < 0.0004 && v.exciter_samples == 0u) {

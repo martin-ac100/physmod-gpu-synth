@@ -142,23 +142,25 @@ in-loop HF damping, felt hammer, register level correction):**
   the dispersion coefficient grows with register (thin treble strings carry
   proportionally more bending-stiffness inharmonicity) — stretching upper
   partials sharp: the piano inharmonicity signature.
-- **Felt hammer exciter (harpsichord + treble fix):** replaces the old
+- **Felt hammer exciter (harpsichord + treble + brightness fix):** replaces the old
   tone/noise-blend exciter that was 79% full-band white noise at default
   hardness (feeding every partial equally — bright, clanky, harpsichord-like).
-  Contact width is PERIOD-PROPORTIONAL (treble fix):
-  `pulse_w = clamp(pa·mix(0.90, 0.38, velocity), 6, 240)` samples — 0.90..0.38
-  string periods across velocity (hard = short, soft = long, Weinreich), capped
-  240 bass / 6 top treble. A sin² (Hann) pulse of width W has its first spectral
-  NULL at 2/W cycles/sample: the earlier fixed width (104 samples at v = 0.9)
-  put that null at 923 Hz — ON A5's 880 Hz fundamental — and the top octave went
-  quiet (MEASURED: A5 0.0071 RMS). Scaling W to the period parks the null at
-  2.2..5.3×f0, never on the fundamental. The bump is a smooth sin² envelope
-  with 15% noise weighted by `piano_hammer_hardness`, lowpassed by 2 cascaded
-  1-pole stages (states: `phase_sub`/`phase_sup`) with cutoff
-  `fc_ham = clamp(f0·mix(1.6, 11.0, vel·(0.35+0.65·hardness)), 260, 10500)` Hz
-  — a −12 dB/oct felt rolloff that opens with velocity and hardness; the upper
-  clamp is 10.5 kHz (raised from 6.2) so C6–C8 fortissimo strikes (fc_ham
-  computes up to ~17 kHz) keep their natural treble ping. The filter runs EVERY
+  Contact width is PERIOD-PROPORTIONAL and keys off BOTH velocity AND
+  `piano_hammer_hardness` (brightness fix — a hard hammer is effectively a
+  faster strike): `eff_vel = clamp(v·(0.55+0.65·hard), 0.05, 1)`,
+  `pulse_w = clamp(pa·mix(0.88, 0.22, eff_vel), 4, 220)` samples (hard =
+  short, soft = long, Weinreich). A sin² (Hann) pulse of width W has its
+  first spectral NULL at 2/W cycles/sample: the earlier fixed width (104
+  samples at v = 0.9) put that null at 923 Hz — ON A5's 880 Hz fundamental —
+  and the top octave went quiet. Scaling W to the period parks the null off
+  the fundamental at every register. The bump is a smooth sin² envelope with
+  noise weighted by `hard²` (felt crispness grows only for hard hammers:
+  `(0.08 + 0.34·hard²)`), lowpassed by ONE 1-pole stage (state `phase_sub`)
+  with cutoff `fc_ham = clamp(f0·mix(1.8, 18.0, eff_vel·hard), 320, 14500)` Hz
+  — a −6 dB/oct felt rolloff that opens with velocity AND hardness, so Bright
+  Concert Grand (hardness 0.95) stays genuinely bright while Felt Piano
+  (hardness 0.12) stays warm and muted (verified by
+  `bright_piano_is_brighter_than_felt_piano`). The filter runs EVERY
   sample (not just inside the pulse gate), so its tail rings smoothly into the
   string instead of cutting off.
 - **P4 Weinreich hammer-string coupling:** while the hammer is still in contact
@@ -229,10 +231,13 @@ output IS the bridge sum) collapses to ~0.31× the hold target (11.41 /
 A1 > 1.4×A5 holds (MEASURED 1.53×; the old 1.8× floor was calibrated
 against the single-rate diffusion decay). Velocity dynamics
 (`piano_velocity_brightness_and_dynamics`, dry A4): pp (v = 0.25) RMS
-0.0194 / ff (v = 0.9) 0.0630 = 3.24× (floor 2.5×); upper-harmonic (k =
-4..8) / fundamental power 0.00003 pp vs 0.00089 ff (felt velocity
-brightening); ±0.0¢ at both extremes. The bass LEVEL GAP stays closed:
-E1 0.0061 → 0.0526 (8.6×).
+0.0210 / ff (v = 0.9) 0.0565 = 2.69× (floor 2.5×); upper-harmonic (k =
+4..8) / fundamental power 0.00040 pp vs 0.02390 ff (60× brighter at ff —
+the brightness fix strengthens felt velocity brightening); ±0.0¢ at both
+extremes. The bass LEVEL GAP stays closed: E1 0.0061 → 0.0549 (9.0×).
+Bright-vs-Felt contrast (`bright_piano_is_brighter_than_felt_piano`, dry
+C4 v = 0.75): upper/fund ratio −12.7 dB (Bright Concert Grand) vs
+−33.9 dB (Felt Piano) = +21.2 dB (floor +8 dB).
 
 **Known approximations:** the hammer is a prescribed exciter, not a two-mass
 contact simulator (Weinreich is modeled through pulse width + contact damping,
@@ -602,7 +607,7 @@ param block (mapped semantics, documented in `gpu_types.rs` and `bank.rs`):
 | PipeOrgan (12) | organ | drawbars = pipe stops, percussion = chiff amount |
 | TechnoVa (13) | rhodes | tone = cutoff, decay = filter env, buzz = resonance + grit, tremolo = detune spread |
 | TechnoFm (14) | mallet | hardness = FM index, decay = mod env, inharmonic = ratio, tremolo = phase feedback |
-| RockGuitar (15) | guitar | identical semantics; drive = ADAA cascade depth |
+| RockGuitar (15) | guitar | identical semantics; drive = shared Plexi bus-amp depth (fx_mix) |
 
 **PipeOrgan** — additive pipe-rank bank: 9 drawbar stops at harmonic ratios
 (0.5 .. 10) with a flue spectral tilt (0.50 at the top stop vs 1.00 at the
@@ -632,12 +637,21 @@ mod_prev)` with mod_prev ∈ [−1,1] — a contraction, no runaway. Presets dry
 
 **RockGuitar** — the Electric Guitar waveguide verbatim (Thiran reads, age
 guards, damper LP, pluck/pickup taps, register T60 law) with a longer sustain
-(hold 9.5 s bass → 2.8 s treble, release 0.12 s) and a 3-stage ADAA cascade:
-asymmetric preshape (0.22 u² term) → soft-knee interstage compressor
-(`s/(1+0.45|s|)`) → output power stage; every saturation is ADAA
-(divided-difference tanh) so no fold-back harmonics; states in modal_y1.x/.y.
-IR: high-gain 4×12 cab (105 Hz thump + 1250/2400 Hz presence, 2-pass tweeter
-MA). Presets: ir_mix 0.78..0.90, reverb_mix 0.14..0.28.
+(hold 9.5 s bass → 2.8 s treble, release 0.12 s) and a deliberately LIGHT
+per-voice chain (AC/DC Marshall Plexi topology): bright string loop
+(`lp_alpha = 0.03 + damping·0.35`), full bridge-humbucker fundamental
+(`0.85·next − 0.32·pickup`), gentle humbucker compression (`tanh(1.4x)·0.75`).
+The real crunch lives in fx_mix phase 1 — a SHARED bus amp (asymmetric ADAA
+preamp, drive 1.6..9.6 + tanh power stage) that drives the SUMMED chord, so
+power chords intermodulate like a real tube amp. IR: close-miked 4x12
+Celestion Greenback cab (105/320/1450/2450/3600 Hz modes, direct tap 0.25,
+4-pass speaker-cone low-pass — steep >5 kHz rolloff, no dense-reflection
+scatter so no HF fizz leak). Presets: ir_mix 0.78..0.90, reverb_mix
+0.14..0.28. MEASURED (`rock_guitar_power_chord_intermodulation_and_cab_
+rolloff`, Preset 60, A2+E3 power chord v = 0.85, wet): shared-bus
+intermodulation at the 55 Hz difference tone sits +38.5 dB over an empty
+82.5 Hz control and −11.2 dB under the fundamentals; the >7 kHz band is
++45.0 dB below the 200–3000 Hz midband (floor +15 dB); |DC| < 0.005.
 
 **The bank** — `factory_bank()` returns 128 presets: 0-11 Acoustic Pianos,
 12-23 Electric Keys & Harp (Rhodes/Harp), 24-35 Hammond & Combo Organs,

@@ -34,7 +34,7 @@ Real physics models, not samples or subtractive synthesis — see
 | 13 | Pipe Organ | Additive flue/reed stops with flue spectral tilt + speech chiff + wind noise (preset bank engine) |
 | 14 | Techno VA Synth | 5x polyBLEP supersaw + sub square + DC-blocked resonant 2-pole LP with log-cutoff env + ADAA grit (preset bank engine) |
 | 15 | Techno FM Synth | 2-op FM with decaying index envelope + bounded phase feedback (preset bank engine) |
-| 16 | Rock Guitar | High-gain KS waveguide + 3-stage ADAA cascade (preshape -> compressor -> power stage) (preset bank engine) |
+| 16 | Rock Guitar | Bright humbucker KS waveguide + shared Marshall Plexi bus crunch (fx_mix) + 4x12 Greenback cab IR (preset bank engine) |
 
 Voices are **multi-timbral**: the instrument is stamped at note allocation, so
 a ringing voice keeps its physics when you switch instruments mid-note.

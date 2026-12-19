@@ -1,11 +1,15 @@
 // Pass 2: Master Mixdown + 256-Tap FIR Convolution (Cab/Body/Soundboard
 // IR) + 8-Channel FDN Reverb (orthogonal feedback delay network) + Doppler Leslie.
-// P8: the guitar tube-amp preamp moved INTO the per-voice physics pass, so the
-// FX bus is instrument-neutral (the guitar branch in phys_synth.wgsl carries
-// the asymmetric transfer).
+// P11 (AC/DC rock guitar): the Marshall Plexi crunch lives HERE — a shared
+// bus amp in phase 1 that drives the SUMMED chord, so power chords
+// intermodulate like a real amp. The 4x12 Greenback cab IR (phase 3) then
+// shapes the distorted output. All other instruments keep the instrument-
+// neutral bus (their per-voice physics pass in phys_synth.wgsl carries any
+// saturation, e.g. the electric guitar's single tube preamp).
 //
 // Parallelized: one workgroup of 256 threads — one thread per sample in the block.
-//   Phase 1 (all threads): 256-voice dry mix -> dry_tmp + fx_history ring;
+//   Phase 1 (all threads): 256-voice dry mix -> (Rock Guitar: shared Plexi
+//           bus amp) -> dry_tmp + fx_history ring;
 //           FDN delayed reads d[c] = fdn_lines[c*FDN_LEN + (pos - L_c)] for the 8
 //           channels. Every FDN delay (1553..7993) exceeds the 256-sample block, so
 //           all reads land in stable previous-block slots — no read-back races.
@@ -50,6 +54,25 @@ const FDN_D4: u32 = 5903u;
 const FDN_D5: u32 = 6857u;
 const FDN_D6: u32 = 7451u;
 const FDN_D7: u32 = 7993u;
+
+// 1st-order ADAA (analytic derivative adaptation) tanh — copied from
+// phys_synth.wgsl: a memoryless tanh(u) sampled per-sample folds its
+// harmonics above Nyquist; ADAA instead evaluates the DIVIDED DIFFERENCE of
+// the exact antiderivative F(u) = log(cosh(u)) = |u| + log(1 + exp(-2|u|))
+// - ln2 (F' = tanh, F(0) = 0, overflow-safe: exp(-2|u|) <= 1 for all real u)
+// over the one-sample interval [u_prev, u] — the band-limited slope the
+// ear actually hears. |diff| < 1e-4 collapses to the midpoint tanh.
+fn adaa_tanh_F(u: f32) -> f32 {
+    let a = abs(u);
+    return a + log(1.0 + exp(-2.0 * a)) - 0.69314718;
+}
+fn adaa_tanh(u: f32, u_prev: f32) -> f32 {
+    let diff = u - u_prev;
+    if (abs(diff) < 1e-4) {
+        return tanh(0.5 * (u + u_prev));
+    }
+    return (adaa_tanh_F(u) - adaa_tanh_F(u_prev)) / diff;
+}
 
 struct GlobalUniforms {
     instrument: u32,
@@ -231,7 +254,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let damp_seed_b = fx_state.damp_b; // (ch 4-7)
     let sr = globals.sample_rate;
 
-    // --- Phase 1: dry mix (+ tube amp), history write, FDN delayed reads ---
+    // --- Phase 1: dry mix + shared Marshall Plexi bus amp, history write, FDN reads ---
     var dry_l = 0.0;
     var dry_r = 0.0;
     for (var v = 0u; v < 256u; v++) {
@@ -241,7 +264,50 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         dry_r += samp * (0.72 + pan * 0.28);
     }
 
-    let dry = vec2<f32>(dry_l, dry_r);
+    // Stage the RAW dry mix into sig_tmp so each thread can read its neighbor's
+    // raw sample for the ADAA divided difference (sig_tmp is dead storage until
+    // phase 3 overwrites it — no conflict; one thread writes/reads its own slot
+    // and s-1 after the barrier).
+    let dry_raw = vec2<f32>(dry_l, dry_r);
+    sig_tmp[s] = dry_raw;
+    workgroupBarrier();
+
+    var dry = dry_raw;
+    if (globals.instrument == 15u) {
+        // Marshall Plexi shared bus crunch: the WHOLE mix (a power chord's two
+        // notes included) is driven through one amp, so simultaneous notes
+        // intermodulate exactly like a real tube amp — per-voice distortion
+        // could never do that. The 4x12 Greenback cab IR (phase 3 FIR) then
+        // filters the amp output. Moderate, open AC/DC crunch (not a 25x
+        // buzzsaw): drive 1.6 .. 9.6 across guitar_drive.
+        let drive = 1.6 + params.guitar_drive * 8.0;
+        // ADAA previous-sample reference: the previous thread's raw dry mix,
+        // pushed through the SAME preamp transfer so the divided-difference
+        // interval [u_prev, u] lives in one domain. At s == 0 there is no
+        // previous sample in the block, so use this sample itself (diff = 0 ->
+        // midpoint-tanh path).
+        var prev_raw = sig_tmp[s];
+        if (s > 0u) {
+            prev_raw = sig_tmp[s - 1u];
+        }
+        // Preamp stage: asymmetric tube transfer (even harmonics) +
+        // band-limited saturation, per channel.
+        let pu = prev_raw.x * drive;
+        let pu_asym = pu + 0.20 * (pu * pu) / (1.0 + abs(pu));
+        let u_l = dry.x * drive;
+        let u_r = dry.y * drive;
+        let uas_l = u_l + 0.20 * (u_l * u_l) / (1.0 + abs(u_l));
+        let uas_r = u_r + 0.20 * (u_r * u_r) / (1.0 + abs(u_r));
+        let s1_l = adaa_tanh(uas_l, pu_asym);
+        let s1_r = adaa_tanh(uas_r, pu_asym);
+        // Power stage: output saturation + level trim (bounded, no DC ramp —
+        // the master DC blocker downstream is the backstop).
+        let p_gain = 1.2 + params.guitar_drive * 1.4;
+        dry = vec2<f32>(tanh(s1_l * p_gain) * 0.70, tanh(s1_r * p_gain) * 0.70);
+        dry_l = dry.x;
+        dry_r = dry.y;
+    }
+
     fx_history[wpos & FX_RING_MASK] = dry; // consumed by FUTURE blocks
     dry_tmp[s] = dry;
 

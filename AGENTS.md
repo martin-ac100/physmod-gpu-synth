@@ -37,8 +37,9 @@ roadmap P2–P8 complete; see `PHYSICS.md` for the full model documentation):
     resonant 2-pole LP (log-cutoff env) + ADAA grit; reuses the rhodes block
 14. **Techno FM Synth** — 2-op FM + decaying index envelope + bounded phase
     feedback; reuses the mallet block
-15. **Rock Guitar** — high-gain KS waveguide + 3-stage ADAA cascade
-    (preshape/compressor/power); reuses the guitar block
+15. **Rock Guitar** — bright humbucker KS waveguide + shared Marshall Plexi
+    bus crunch in fx_mix (summed-chord drive) + 4x12 Greenback cab IR;
+    reuses the guitar block
 
 The 4 preset-bank engines (12-15) back the 128-program factory preset bank
 (`phys-shared/src/bank.rs`; MIDI Program Change 0xC0 / IPC `select_preset`).

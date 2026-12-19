@@ -1656,11 +1656,12 @@ mod tests {
                 // HARPSICHORD FIX: the old register-INDEPENDENT pulse (92
                 // samples at v=0.9) coupled weakly into long bass periods
                 // (measured 0.0061 RMS at E1 — the ~25 dB level gap). The
-                // period-proportional felt hammer (pulse_w = 0.38..0.90
-                // periods, capped 6..240 samples) plus out_scale monochord
-                // 0.5 -> 1.0 closes the gap; E1 measures > 0.02 (see
-                // piano_register_loudness_balance). The 0.005 audibility
-                // floor stays as the hard regression guard for every register.
+                // period-proportional felt hammer (BRIGHTNESS FIX: contact
+                // width 0.88..0.22 effective periods, capped 4..220 samples)
+                // plus out_scale monochord 0.5 -> 1.0 closes the gap; E1
+                // measures > 0.02 (see piano_register_loudness_balance). The
+                // 0.005 audibility floor stays as the hard regression guard
+                // for every register.
                 r > 0.005,
                 "{} not audible: RMS {:.4} (want > 0.005)",
                 name,
@@ -2232,5 +2233,226 @@ mod tests {
             sat_frac * 100.0
         );
         println!("FDN max-decay stress: {}/{} samples saturated ({:.1}%)", saturated, total, sat_frac * 100.0);
+    }
+
+    /// Goertzel power with a small frequency sweep (max over f +/- sweep_hz).
+    /// Piano stiffness stretches upper partials a few Hz sharp of k*f0 and
+    /// strike pitch-stretch moves the fundamental during the attack — a fixed
+    /// probe scallops off the true peak. The sweep parks the probe on it.
+    fn goertzel_power_swept(samples: &[f32], freq: f32, sr: f32, sweep_hz: f32) -> f32 {
+        let mut best = 0.0f32;
+        let steps = 13i32;
+        for i in -steps..=steps {
+            let f = freq + sweep_hz * (i as f32 / steps as f32);
+            let p = goertzel_power(samples, f, sr);
+            if p > best {
+                best = p;
+            }
+        }
+        best
+    }
+
+    /// PART B verification: Preset 1 (Bright Concert Grand, hammer hardness
+    /// 0.95) must be GENUINELY brighter than Preset 3 (Felt Piano, hardness
+    /// 0.12). Dry C4 renders (261.63 Hz, v = 0.75, 64 blocks, ir_mix/reverb
+    /// forced to 0 so the hammer/filter difference IS the measurement): the
+    /// upper-harmonic (k = 4..8) power relative to the fundamental must be at
+    /// least +8 dB higher for the Bright grand than for the Felt.
+    #[tokio::test]
+    async fn bright_piano_is_brighter_than_felt_piano() {
+        let mut engine = match GpuSynthEngine::new().await {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("GPU unavailable in test environment, skipping: {e}");
+                return;
+            }
+        };
+        engine.upload_ir(&generate_ir(InstrumentKind::Piano));
+        let sr = GlobalUniforms::default().sample_rate;
+        let bank = phys_shared::bank::factory_bank();
+        let dry_preset = |prog: u8| -> InstrumentParams {
+            let p = bank.iter().find(|p| p.program == prog).expect("preset missing").params.clone();
+            let mut dry = p;
+            dry.ir_mix = 0.0;
+            dry.reverb_mix = 0.0;
+            dry
+        };
+        let c4 = 261.63;
+        let bright =
+            render_note_velocity(&mut engine, InstrumentKind::Piano, c4, 0.75, dry_preset(1), 64).await;
+        let felt =
+            render_note_velocity(&mut engine, InstrumentKind::Piano, c4, 0.75, dry_preset(3), 64).await;
+
+        // Upper-harmonic ratio k=4..8 vs fundamental, probed at the MEASURED
+        // fundamental with a sweep (see goertzel_power_swept).
+        let upper_ratio_db = |samples: &Vec<f32>| -> f32 {
+            let cents = measure_cents(samples, c4, sr);
+            let f0 = c4 * 2f32.powf(cents / 1200.0);
+            let p_fund = goertzel_power_swept(samples, f0, sr, 4.0);
+            let mut p_upper = 0.0;
+            for k in 4..=8 {
+                p_upper += goertzel_power_swept(samples, k as f32 * f0, sr, 8.0);
+            }
+            10.0 * ((p_upper / p_fund.max(1e-12)) as f64).log10() as f32
+        };
+        let db_bright = upper_ratio_db(&bright);
+        let db_felt = upper_ratio_db(&felt);
+        println!(
+            "Bright vs Felt C4 (v=0.75, dry): upper(4-8)/fund Bright {db_bright:+.1} dB | Felt {db_felt:+.1} dB | delta {:+.1} dB (want >= 8)",
+            db_bright - db_felt
+        );
+        assert!(
+            bright.iter().all(|x| x.is_finite()) && felt.iter().all(|x| x.is_finite()),
+            "piano renders went non-finite"
+        );
+        assert!(
+            db_bright - db_felt >= 8.0,
+            "Bright Concert Grand is only {:+.1} dB brighter than Felt Piano (want >= 8 dB): bright {db_bright:+.1} / felt {db_felt:+.1}",
+            db_bright - db_felt
+        );
+    }
+
+    /// PART A verification: Rock Guitar (Preset 60, AC/DC Plexi Rhythm) on a
+    /// 2-note A2 + E3 power chord (110 + 165 Hz, v = 0.85), wet through the
+    /// 4x12 Greenback cab IR. The shared Marshall Plexi bus amp must produce
+    /// audible intermodulation at the 55 Hz difference tone (165 - 110 — not a
+    /// harmonic of either note, so only a shared nonlinearity can create it),
+    /// and the cab's 4-pass speaker-cone low-pass must bury everything above
+    /// 7 kHz at least 15 dB below the 200-3000 Hz midband (zero fizz leak).
+    /// Also: finite output, |DC| < 0.005.
+    #[tokio::test]
+    async fn rock_guitar_power_chord_intermodulation_and_cab_rolloff() {
+        let mut engine = match GpuSynthEngine::new().await {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("GPU unavailable in test environment, skipping: {e}");
+                return;
+            }
+        };
+        engine.upload_ir(&generate_ir(InstrumentKind::RockGuitar));
+        let sr = GlobalUniforms::default().sample_rate;
+        let bank = phys_shared::bank::factory_bank();
+        // Preset 60 stays WET (ir_mix 0.90): the cab IR is part of the measurement.
+        let params = bank
+            .iter()
+            .find(|p| p.program == 60)
+            .expect("preset 60 missing")
+            .params
+            .clone();
+
+        let mut voices = [VoiceState::default(); MAX_VOICES];
+        voices[0] = VoiceState {
+            freq_hz: 110.0,
+            velocity: 0.85,
+            gate: 1,
+            active: 1,
+            exciter_samples: 300,
+            rng_state: 0x12345678,
+            energy: 1.0,
+            instrument: InstrumentKind::RockGuitar as u32,
+            ..Default::default()
+        };
+        voices[1] = VoiceState {
+            freq_hz: 165.0,
+            velocity: 0.85,
+            gate: 1,
+            active: 1,
+            exciter_samples: 300,
+            rng_state: 0x9E3779B9,
+            energy: 1.0,
+            instrument: InstrumentKind::RockGuitar as u32,
+            ..Default::default()
+        };
+        let globals = GlobalUniforms {
+            instrument: InstrumentKind::RockGuitar as u32,
+            ..Default::default()
+        };
+        let mut out = [0.0f32; BLOCK_SIZE * 2];
+        // 128 blocks (~1.4 s): steady state + 1.47 Hz analysis resolution so
+        // the strong 110 Hz fundamental cannot leak into the 55 Hz probe.
+        let mut samples = Vec::with_capacity(BLOCK_SIZE * 128);
+        for _ in 0..128u32 {
+            engine
+                .render_block(&globals, &params, &mut voices, &mut out)
+                .expect("render_block failed");
+            for i in 0..BLOCK_SIZE {
+                samples.push(out[2 * i]);
+            }
+        }
+        assert!(
+            samples.iter().all(|x| x.is_finite()),
+            "rock guitar power chord went non-finite"
+        );
+        let dc = samples.iter().sum::<f32>() / samples.len() as f32;
+        assert!(
+            dc.abs() < 0.005,
+            "rock guitar chord carries DC {dc:+.5} (want < 0.005)"
+        );
+
+        // Steady-state window (attack dropped). Hann-windowed Goertzel: the
+        // rectangular window would leak the 110 Hz fundamental into the 55 Hz
+        // difference-tone probe.
+        let steady = &samples[2048..];
+        let n = steady.len() as f32;
+        let gp = |freq: f32| -> f64 {
+            let w = 2.0 * std::f32::consts::PI * freq / sr;
+            let coeff = 2.0 * w.cos();
+            let mut s1 = 0.0f32;
+            let mut s2 = 0.0f32;
+            for (j, &x) in steady.iter().enumerate() {
+                let win = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * j as f32 / n).cos());
+                let s0 = x * win + coeff * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+            (s1 * s1 + s2 * s2 - coeff * s1 * s2) as f64
+        };
+        let db = |p: f64| 10.0 * (p / 1e-12).log10() as f32;
+
+        let p_f1 = gp(110.0);
+        let p_f2 = gp(165.0);
+        let p_im = gp(55.0); // difference tone f2 - f1: shared-bus proof
+        // Control: 82.5 Hz is neither a harmonic of 110/165 nor an IM product
+        // (every steady-state tone sits on the 55 Hz grid; 82.5 = 1.5 * 55).
+        let p_ctrl = gp(82.5);
+        let im_over_ctrl_db = db(p_im) - db(p_ctrl);
+        let im_over_fund_db = db(p_im) - db(p_f1.max(p_f2));
+        println!(
+            "Rock guitar power chord: 110 Hz {:+.1} dB | 165 Hz {:+.1} dB | IM 55 Hz {:+.1} dB | ctrl 82.5 Hz {:+.1} dB | IM/ctrl {im_over_ctrl_db:+.1} dB | IM/fund {im_over_fund_db:+.1} dB",
+            db(p_f1), db(p_f2), db(p_im), db(p_ctrl)
+        );
+        assert!(
+            p_f1 > 0.0 && p_f2 > 0.0 && p_im > 0.0,
+            "fundamental/IM powers non-positive: f1 {p_f1} f2 {p_f2} im {p_im}"
+        );
+        assert!(
+            im_over_ctrl_db >= 6.0,
+            "no shared-bus intermodulation: 55 Hz IM only {im_over_ctrl_db:+.1} dB over the 82.5 Hz control (want >= 6)"
+        );
+
+        // Cab rolloff: mean band power above 7 kHz vs the 200-3000 Hz midband,
+        // probed on a 20 Hz grid (identical scheme both bands).
+        let band_power = |lo: f32, hi: f32| -> f64 {
+            let mut acc = 0.0f64;
+            let mut cnt = 0u32;
+            let mut f = lo;
+            while f < hi {
+                acc += gp(f);
+                cnt += 1;
+                f += 20.0;
+            }
+            acc / cnt as f64
+        };
+        let mid = band_power(200.0, 3000.0);
+        let high = band_power(7000.0, 23000.0);
+        let rolloff_db = db(mid) - db(high);
+        println!(
+            "Cab rolloff: midband(200-3000) {:+.1} dB | >7 kHz {:+.1} dB | rolloff {rolloff_db:+.1} dB (want >= 15)",
+            db(mid), db(high)
+        );
+        assert!(
+            rolloff_db >= 15.0,
+            "cab HF fizz leak: >7 kHz band only {rolloff_db:+.1} dB below midband (want >= 15)"
+        );
     }
 }
